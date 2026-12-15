@@ -260,7 +260,7 @@ static PyObject *angle_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwarg
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -281,6 +281,7 @@ static PyObject *angle_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwarg
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -299,19 +300,19 @@ static PyObject *angle_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwarg
             if (thread_create(&threads[t], angle_to_pixel_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -556,7 +557,7 @@ static PyObject *pixel_to_angle(PyObject *dummy, PyObject *args, PyObject *kwarg
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -577,6 +578,7 @@ static PyObject *pixel_to_angle(PyObject *dummy, PyObject *args, PyObject *kwarg
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -595,19 +597,19 @@ static PyObject *pixel_to_angle(PyObject *dummy, PyObject *args, PyObject *kwarg
             if (thread_create(&threads[t], pixel_to_angle_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -1677,7 +1679,7 @@ static PyObject *nest_to_ring(PyObject *dummy, PyObject *args, PyObject *kwargs)
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -1698,6 +1700,7 @@ static PyObject *nest_to_ring(PyObject *dummy, PyObject *args, PyObject *kwargs)
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -1713,19 +1716,19 @@ static PyObject *nest_to_ring(PyObject *dummy, PyObject *args, PyObject *kwargs)
             if (thread_create(&threads[t], nest_to_ring_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -1946,7 +1949,7 @@ static PyObject *ring_to_nest(PyObject *dummy, PyObject *args, PyObject *kwargs)
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -1967,6 +1970,7 @@ static PyObject *ring_to_nest(PyObject *dummy, PyObject *args, PyObject *kwargs)
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -1987,19 +1991,19 @@ static PyObject *ring_to_nest(PyObject *dummy, PyObject *args, PyObject *kwargs)
             if (thread_create(&threads[t], ring_to_nest_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -2293,7 +2297,7 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -2314,6 +2318,7 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -2335,19 +2340,19 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
             if (thread_create(&threads[t], boundaries_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -2583,7 +2588,7 @@ static PyObject *vector_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwar
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -2604,6 +2609,7 @@ static PyObject *vector_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwar
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -2622,19 +2628,19 @@ static PyObject *vector_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwar
             if (thread_create(&threads[t], vector_to_pixel_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -2876,7 +2882,7 @@ static PyObject *pixel_to_vector(PyObject *dummy, PyObject *args, PyObject *kwar
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -2897,6 +2903,7 @@ static PyObject *pixel_to_vector(PyObject *dummy, PyObject *args, PyObject *kwar
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -2915,19 +2922,19 @@ static PyObject *pixel_to_vector(PyObject *dummy, PyObject *args, PyObject *kwar
             if (thread_create(&threads[t], pixel_to_vector_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -3209,7 +3216,7 @@ static PyObject *neighbors_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -3230,6 +3237,7 @@ static PyObject *neighbors_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -3247,19 +3255,19 @@ static PyObject *neighbors_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             if (thread_create(&threads[t], neighbors_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -3463,7 +3471,7 @@ static PyObject *max_pixel_radius(PyObject *dummy, PyObject *args, PyObject *kwa
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -3484,6 +3492,7 @@ static PyObject *max_pixel_radius(PyObject *dummy, PyObject *args, PyObject *kwa
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -3502,19 +3511,19 @@ static PyObject *max_pixel_radius(PyObject *dummy, PyObject *args, PyObject *kwa
             if (thread_create(&threads[t], max_pixel_radius_worker, &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
@@ -3790,7 +3799,7 @@ static PyObject *get_interpolation_weights(PyObject *dummy, PyObject *args, PyOb
         }
 
         threads = malloc(n_threads * sizeof(thread_handle_t));
-        thread_data = malloc(n_threads * sizeof(ThreadData));
+        thread_data = calloc(n_threads, sizeof(ThreadData));
 
         if (threads == NULL || thread_data == NULL) {
             PyErr_SetString(PyExc_MemoryError, "Failed to allocate thread resources");
@@ -3811,6 +3820,7 @@ static PyObject *get_interpolation_weights(PyObject *dummy, PyObject *args, PyOb
         npy_intp chunk_size = iter_size / n_threads;
         npy_intp remainder = iter_size % n_threads;
         bool thread_creation_failed = false;
+        int n_started = 0;
 
         for (int t = 0; t < n_threads; t++) {
             thread_data[t].start_idx = t * chunk_size + (t < remainder ? t : remainder);
@@ -3832,19 +3842,19 @@ static PyObject *get_interpolation_weights(PyObject *dummy, PyObject *args, PyOb
                               &thread_data[t]) != 0) {
                 thread_creation_failed = true;
                 snprintf(thread_data[t].err, ERR_SIZE, "Failed to create thread %d", t);
-                n_threads = t;
                 break;
             }
+            n_started++;
         }
 
-        for (int t = 0; t < n_threads; t++) {
+        for (int t = 0; t < n_started; t++) {
             thread_join(threads[t]);
         }
 
         NPY_END_ALLOW_THREADS
 
         if (thread_creation_failed) {
-            PyErr_SetString(PyExc_RuntimeError, err);
+            PyErr_SetString(PyExc_RuntimeError, thread_data[n_started].err);
             goto fail;
         }
 
