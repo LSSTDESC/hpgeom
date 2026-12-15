@@ -67,7 +67,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: [build_and_test]
     env:
-      CIBW_BUILD: "cp3{10,11,12,13,14}-{manylinux_x86_64,manylinux_aarch64,macosx_arm64,macosx_x86_64,win_amd64}"
+      CIBW_BUILD: "cp3{10,11,12,13,14,14t,15,15t}-{manylinux_x86_64,manylinux_aarch64,macosx_arm64,macosx_x86_64,win_amd64}"
       CIBW_ARCHS_MACOS: "x86_64 arm64"
       CIBW_ARCHS_LINUX: "auto aarch64"
 
