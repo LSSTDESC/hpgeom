@@ -4085,5 +4085,14 @@ static struct PyModuleDef hpgeom_module = {PyModuleDef_HEAD_INIT, "_hpgeom", NUL
 
 PyMODINIT_FUNC PyInit__hpgeom(void) {
     import_array();
-    return PyModule_Create(&hpgeom_module);
+    PyObject *m = PyModule_Create(&hpgeom_module);
+#ifdef Py_GIL_DISABLED
+    // The module keeps no mutable global state and its worker threads only
+    // touch their own iterator copies, so it does not need the GIL.
+    if (m != NULL && PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+#endif
+    return m;
 }
