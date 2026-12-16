@@ -24,7 +24,7 @@ jobs:
           # This gives us arm64
           - os: macos-latest
             python-version: "3.13"
-          - os: windows-latest
+          - os: windows-2022
             python-version: "3.13"
           # healpy has no wheels for these versions, so the comparisons
           # with healpy are skipped.
