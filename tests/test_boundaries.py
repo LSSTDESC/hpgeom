@@ -123,6 +123,30 @@ def test_boundaries_multiple_nside():
     assert lat3.shape == (2, 4)
 
 
+@pytest.mark.parametrize("nside", [2**7, 2**10, 2**20])
+@pytest.mark.parametrize("step", [1, 4])
+@pytest.mark.parametrize("nest", [True, False])
+def test_boundaries_near_center(nside, step, nest):
+    """Test that every boundary point is close to its pixel center."""
+    rng = np.random.default_rng(12345)
+    pixels = rng.integers(0, hpgeom.nside_to_npixel(nside), 1_000)
+
+    lon, lat = hpgeom.boundaries(nside, pixels, step=step, nest=nest)
+    assert lon.shape == (pixels.size, 4*step)
+    assert np.all(np.isfinite(lon))
+    assert np.all(np.isfinite(lat))
+
+    lon_center, lat_center = hpgeom.pixel_to_angle(nside, pixels, nest=nest)
+    vec = hpgeom.angle_to_vector(lon.ravel(), lat.ravel()).reshape(pixels.size, 4*step, 3)
+    vec_center = hpgeom.angle_to_vector(lon_center, lat_center)
+    cos_dist = np.clip(np.einsum("ijk,ik->ij", vec, vec_center), -1.0, 1.0)
+    dist = np.rad2deg(np.arccos(cos_dist))
+
+    max_radius = hpgeom.max_pixel_radius(nside)
+    assert np.all(dist <= max_radius*(1.0 + 1e-6))
+    assert np.all(dist > 0.0)
+
+
 @pytest.mark.parametrize("size", [1_000, 50_001])
 @pytest.mark.parametrize("n_threads", [2])
 def test_boundaries_threads(size, n_threads):
