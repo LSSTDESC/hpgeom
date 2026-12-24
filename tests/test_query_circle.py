@@ -313,6 +313,42 @@ def test_query_circle_large(lonlat, radius, nest):
     assert np.all(np.isin(inside, pixels_inclusive))
 
 
+def test_query_circle_inclusive_ring_opposite():
+    """Test for the pixel directly opposite to the circle center (healpy issue 968)."""
+    pixels = hpgeom.query_circle(
+        4, np.deg2rad(174.0), np.deg2rad(45.0), np.deg2rad(9.9),
+        inclusive=True, fact=4, nest=False, lonlat=False,
+    )
+    assert 190 in pixels
+
+
+@pytest.mark.parametrize("nside", [4, 16, 64, 2**14, 2**20])
+@pytest.mark.parametrize("south", [True, False])
+def test_query_circle_inclusive_ring_near_pole(nside, south):
+    """Test that inclusive circles near the poles are not missing any pixels."""
+    rng = np.random.RandomState(12345)
+
+    for lon in np.arange(0.0, 360.0, 45.0):
+        for _ in range(10):
+            # These sizes are in units of the approximate pixel size.
+            theta = min(rng.uniform(0.2, 8.0)/nside, 0.3)
+            radius = min(rng.uniform(0.5, 15.0)/nside, 0.5)
+            if south:
+                theta = np.pi - theta
+
+            # All of the pixels with a sub-pixel center in the circle must be included.
+            sub_pixels = hpgeom.query_circle(
+                nside*16, theta, np.deg2rad(lon), radius, nest=True, lonlat=False,
+            )
+            overlap = hpgeom.nest_to_ring(nside, np.unique(sub_pixels//16**2))
+
+            pixels = hpgeom.query_circle(
+                nside, theta, np.deg2rad(lon), radius,
+                inclusive=True, fact=4, nest=False, lonlat=False,
+            )
+            assert np.all(np.isin(overlap, pixels))
+
+
 def test_query_circle_nan():
     """Test that nan parameters raise."""
     with pytest.raises(ValueError, match=r"lon = .* is not finite"):

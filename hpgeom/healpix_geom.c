@@ -816,11 +816,13 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         for (int64_t iz = irmin; iz <= irmax; ++iz) {
             double z = ring2z(hpx, iz);
             double dphi = -1;
+            bool fullcircle = false;
             if (small) {
                 double sth = ring2sth(hpx, iz);
                 double num = chord2big - (z - z0) * (z - z0) - (sth - sth0) * (sth - sth0);
                 double den = 4.0 * sth * sth0;
                 if (num >= den) {  // ring completely inside
+                    fullcircle = true;
                     dphi = HPG_PI - 1e-15;
                 } else if (num > 0) {
                     dphi = 2.0 * asin(sqrt(num / den));
@@ -829,7 +831,8 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
                 double x = (cosrbig - z * z0) * xa;
                 double ysq = 1 - z * z - x * x;
                 if (ysq <= 0) {  // no intersection, ring completely inside or outside
-                    dphi = (fct == 1) ? 0 : HPG_PI - 1e-15;
+                    fullcircle = (fct != 1);
+                    dphi = fullcircle ? HPG_PI - 1e-15 : 0;
                 } else {
                     dphi = atan2(sqrt(ysq), x);
                 }
@@ -845,6 +848,14 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
                 int64_t ip_lo =
                     (int64_t)floor((nr / HPG_TWO_PI) * (ptg_phi - dphi) - shift) + 1;
                 int64_t ip_hi = (int64_t)floor((nr / HPG_TWO_PI) * (ptg_phi + dphi) - shift);
+
+                // Make sure that the full ring is covered (healpy issue 968).
+                if (fullcircle && (ip_hi - ip_lo < nr - 1)) {
+                    if (ip_lo > 0)
+                        --ip_lo;
+                    else
+                        ++ip_hi;
+                }
 
                 if (fct > 1) {
                     while ((ip_lo <= ip_hi) &&
