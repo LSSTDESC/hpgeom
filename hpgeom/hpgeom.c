@@ -705,6 +705,46 @@ fail:
     return NULL;
 }
 
+// Sort non-negative pixel numbers with a radix sort (much faster than a comparison sort, as
+// the pixels from a query are in a limited range).  Returns false if out of memory.
+static bool sort_pixels(int64_t *pix, size_t npix) {
+    if (npix < 256) {
+        for (size_t i = 1; i < npix; i++) {
+            int64_t val = pix[i];
+            size_t j = i;
+            for (; j > 0 && pix[j - 1] > val; j--) pix[j] = pix[j - 1];
+            pix[j] = val;
+        }
+        return true;
+    }
+    int64_t lo = pix[0], hi = pix[0];
+    for (size_t i = 1; i < npix; i++) {
+        if (pix[i] < lo) lo = pix[i];
+        if (pix[i] > hi) hi = pix[i];
+    }
+    int64_t *tmp = malloc(npix * sizeof(int64_t));
+    if (tmp == NULL) return false;
+    int64_t *src = pix, *dst = tmp;
+    for (int shift = 0; shift < 64 && ((hi - lo) >> shift) > 0; shift += 11) {
+        size_t offsets[2048] = {0};
+        for (size_t i = 0; i < npix; i++) offsets[((src[i] - lo) >> shift) & 2047]++;
+        size_t total = 0;
+        for (int i = 0; i < 2048; i++) {
+            size_t n = offsets[i];
+            offsets[i] = total;
+            total += n;
+        }
+        for (size_t i = 0; i < npix; i++)
+            dst[offsets[((src[i] - lo) >> shift) & 2047]++] = src[i];
+        int64_t *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != pix) memcpy(pix, src, npix * sizeof(int64_t));
+    free(tmp);
+    return true;
+}
+
 static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_pixel_ranges,
                                          int convert, healpix_info *hpx) {
     // Convenience routine to share code between query returns.
@@ -737,7 +777,10 @@ static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_
             for (size_t i = 0; i < npix; i++) pix_data[i] = nest2ring(hpx, pix_data[i]);
 
             // And sort the pixels, as is expected.
-            PyArray_Sort((PyArrayObject *)return_arr, 0, NPY_QUICKSORT);
+            if (!sort_pixels(pix_data, npix)) {
+                PyErr_NoMemory();
+                goto fail;
+            }
         }
     }
 

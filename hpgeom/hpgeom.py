@@ -504,7 +504,6 @@ def reorder(map_in, ring_to_nest=True):
     map_out : `np.ndarray`
         Reordered map.
     """
-    from ._hpgeom import ring_to_nest as convert_ring_to_nest
     from ._hpgeom import nest_to_ring as convert_nest_to_ring
 
     # Find the nside
@@ -517,13 +516,15 @@ def reorder(map_in, ring_to_nest=True):
     else:
         groupsize = npix
 
-    map_out = np.zeros_like(map_in)
-    for group in range(npix // groupsize):
-        pixels = np.arange(group*groupsize, (group + 1)*groupsize)
+    map_out = np.empty_like(map_in)
+
+    for start in range(0, npix, groupsize):
+        group = slice(start, start + groupsize)
+        pixels = np.arange(start, start + groupsize)
         if ring_to_nest:
-            map_out[convert_ring_to_nest(nside, pixels)] = map_in[pixels]
+            map_out[group] = map_in[convert_nest_to_ring(nside, pixels)]
         else:
-            map_out[convert_nest_to_ring(nside, pixels)] = map_in[pixels]
+            map_out[convert_nest_to_ring(nside, pixels)] = map_in[group]
 
     return map_out
 

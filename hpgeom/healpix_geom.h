@@ -64,7 +64,12 @@ typedef struct healpix_info {
 healpix_info healpix_info_from_order(int order, enum Scheme scheme);
 healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme);
 
-double fmodulo(double v1, double v2);
+static inline double fmodulo(double v1, double v2) {
+    // modulus function that returns values in range [0, v2)
+    if (v1 >= 0) return (v1 < v2) ? v1 : fmod(v1, v2);
+    double tmp = fmod(v1, v2) + v2;
+    return (tmp == v2) ? 0. : tmp;
+}
 
 int64_t ang2pix(healpix_info *hpx, double theta, double phi);
 int64_t loc2pix(healpix_info *hpx, double z, double phi, double sth, bool hav_sth);

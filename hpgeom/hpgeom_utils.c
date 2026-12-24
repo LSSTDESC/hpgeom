@@ -45,32 +45,6 @@ int hpgeom_check_nside(int64_t nside, Scheme scheme, char *err) {
     return 1;
 }
 
-int hpgeom_check_theta_phi(double theta, double phi, char *err) {
-    err[0] = '\0';
-
-    // These comparisons are written such that NaN is out of range.
-    if (!(theta >= 0.0 && theta <= HPG_PI)) {
-        snprintf(err, ERR_SIZE, "colatitude (theta) = %g out of range [0, pi]", theta);
-        return 0;
-    }
-    if (!(phi >= 0.0 && phi <= HPG_TWO_PI)) {
-        snprintf(err, ERR_SIZE, "longitude (phi) = %g out of range [0, 2*pi]", phi);
-        return 0;
-    }
-    return 1;
-}
-
-int hpgeom_check_pixel(healpix_info *hpx, int64_t pix, char *err) {
-    err[0] = '\0';
-
-    if (pix < 0 || pix >= hpx->npix) {
-        snprintf(err, ERR_SIZE, "Pixel value %" PRId64 " out of range for nside %" PRId64, pix,
-                 hpx->nside);
-        return 0;
-    }
-    return 1;
-}
-
 int hpgeom_check_fact(healpix_info *hpx, long fact, char *err) {
     err[0] = '\0';
 
@@ -117,8 +91,35 @@ int hpgeom_check_semi(double semi_major, double semi_minor, char *err) {
     return 1;
 }
 
-int hpgeom_lonlat_to_thetaphi(double lon, double lat, double *theta, double *phi, bool degrees,
-                              char *err) {
+/* Out-of-line slow paths, called for invalid input only. */
+int hpgeom_theta_phi_error(double theta, double phi, char *err) {
+    err[0] = '\0';
+
+    // These comparisons are written such that NaN is out of range.
+    if (!(theta >= 0.0 && theta <= HPG_PI)) {
+        snprintf(err, ERR_SIZE, "colatitude (theta) = %g out of range [0, pi]", theta);
+        return 0;
+    }
+    if (!(phi >= 0.0 && phi <= HPG_TWO_PI)) {
+        snprintf(err, ERR_SIZE, "longitude (phi) = %g out of range [0, 2*pi]", phi);
+        return 0;
+    }
+    return 1;
+}
+
+int hpgeom_pixel_error(healpix_info *hpx, int64_t pix, char *err) {
+    err[0] = '\0';
+
+    if (pix < 0 || pix >= hpx->npix) {
+        snprintf(err, ERR_SIZE, "Pixel value %" PRId64 " out of range for nside %" PRId64, pix,
+                 hpx->nside);
+        return 0;
+    }
+    return 1;
+}
+
+int hpgeom_lonlat_error(double lon, double lat, double *theta, double *phi, bool degrees,
+                        char *err) {
     err[0] = '\0';
 
     if (!isfinite(lon)) {
@@ -146,26 +147,4 @@ int hpgeom_lonlat_to_thetaphi(double lon, double lat, double *theta, double *phi
     *theta = -lat + HPG_HALFPI;
 
     return 1;
-}
-
-int hpgeom_thetaphi_to_lonlat(double theta, double phi, double *lon, double *lat, bool degrees,
-                              bool check_range, char *err) {
-    int status = 1;
-    err[0] = '\0';
-
-    if (check_range) {
-        status = hpgeom_check_theta_phi(theta, phi, err);
-    }
-
-    if (!status) return status;
-
-    *lon = phi;
-    *lat = -(theta - HPG_HALFPI);
-
-    if (degrees) {
-        *lon *= HPG_R2D;
-        *lat *= HPG_R2D;
-    }
-
-    return status;
 }

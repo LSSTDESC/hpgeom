@@ -181,13 +181,6 @@ static inline void vec3_flip(vec3 *v) {
     v->z *= -1;
 }
 
-double fmodulo(double v1, double v2) {
-    // modulus function that returns values in range [0, v2)
-    if (v1 >= 0) return (v1 < v2) ? v1 : fmod(v1, v2);
-    double tmp = fmod(v1, v2) + v2;
-    return (tmp == v2) ? 0. : tmp;
-}
-
 healpix_info healpix_info_from_order(int order, enum Scheme scheme) {
     healpix_info hpx;
 
@@ -1345,6 +1338,8 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
         dblarr *crlimit1[MAX_ORDER + 1];
         dblarr *crlimit2[MAX_ORDER + 1];
         i64stack *stk = NULL;
+        int *active = NULL;
+        int nactive[MAX_ORDER + 2];
 
         for (int o = 0; o <= MAX_ORDER; o++) {
             crlimit0[o] = NULL;
@@ -1357,6 +1352,17 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             oplus = ilog2(fact);
         }
         int omax = hpx->order + oplus;  // the order up to which we test
+
+        // The disks to check for the pixels at each order; the search is depth-first and so
+        // these are set by the parent of the current pixel.
+        active = (int *)malloc((omax + 2) * nv * sizeof(int));
+        if (active == NULL) {
+            snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+            *status = 0;
+            goto cleanup_nest;
+        }
+        for (size_t i = 0; i < nv; i++) active[i] = (int)i;
+        nactive[0] = (int)nv;
 
         // TODO: ignore all disks with radius>=pi
 
@@ -1399,22 +1405,26 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             int o = (int)temp;
             vec3 pv = pix2vec(&base[o], pix);
 
-            size_t zone = 3;
-            for (size_t i = 0; i < nv; i++) {
+            // The disks that contain all of the parent pixel also contain all of this one,
+            // so only the others need to be checked.
+            const int *check = &active[o * nv];
+            int *check_next = &active[(o + 1) * nv];
+            int ncheck_next = 0;
+            int zone = 3;
+            for (int k = 0; k < nactive[o]; k++) {
+                int i = check[k];
                 double crad = vec3_dotprod(&pv, &norm->data[i]);
-                double crlim;
-                for (size_t iz = 0; iz < zone; iz++) {
-                    if (iz == 0) {
-                        crlim = crlimit0[o]->data[i];
-                    } else if (iz == 1) {
-                        crlim = crlimit1[o]->data[i];
-                    } else {
-                        crlim = crlimit2[o]->data[i];
-                    }
-                    if (crad < crlim)
-                        if ((zone = iz) == 0) goto bailout;
+                if (crad < crlimit0[o]->data[i]) goto bailout;
+                if (crad < crlimit1[o]->data[i]) {
+                    zone = 1;
+                } else if (crad < crlimit2[o]->data[i]) {
+                    zone = intmin(zone, 2);
+                } else {
+                    continue;
                 }
+                check_next[ncheck_next++] = i;
             }
+            nactive[o + 1] = ncheck_next;
             check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive, &stacktop,
                              status, err);
             if (!*status) goto cleanup_nest;
@@ -1426,6 +1436,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             if (crlimit1[o] != NULL) dblarr_delete(crlimit1[o]);
             if (crlimit2[o] != NULL) dblarr_delete(crlimit2[o]);
         }
+        if (active != NULL) free(active);
         if (stk != NULL) i64stack_delete(stk);
     }
 }
