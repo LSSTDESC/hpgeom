@@ -94,9 +94,6 @@ void get_ring_info_small(healpix_info *hpx, int64_t ring, int64_t *startpix, int
                          bool *shifted);
 
 double max_pixrad(healpix_info *hpx);
-bool check_pixel_ring(healpix_info *hpx1, healpix_info *hpx2, int64_t pix, int64_t nr,
-                      int64_t ipix1, int fct, double cz, double cphi, double cosrp2,
-                      int64_t cpix);
 void check_pixel_nest(int o, int order_, int omax, int zone, struct i64rangeset *pixset,
                       int64_t pix, struct i64stack *stk, bool inclusive, int *stacktop,
                       int *status, char *err);
@@ -116,8 +113,9 @@ void xyf2loc(double x, double y, int face, double *z, double *phi, double *sth,
 void locToVec3(double z, double phi, double sth, bool have_sth, vec3 *vec);
 void boundaries(healpix_info *hpx, int64_t pix, size_t step, pointingarr *out, int *status);
 void neighbors(healpix_info *hpx, int64_t pix, i64stack *result, int *status, char *err);
-void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
-                     i64rangeset *pixset, int *status, char *err);
+void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta_lo,
+                     double theta_hi, int fact, i64rangeset *pixset, int *status, char *err);
+bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex);
 void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset *pixset,
                    int *status, char *err);
 void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fact,

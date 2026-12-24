@@ -276,14 +276,17 @@ def npixel_to_nside(npixel):
     """
     if (np.any(npixel <= 0)):
         raise ValueError("Illegal npixel (must be positive)")
-    nside = np.sqrt(np.atleast_1d(npixel)/12.0)
-    if np.any(nside != np.floor(nside)):
+    _npixel = np.atleast_1d(npixel)
+    nside = np.round(np.sqrt(_npixel/12.0)).astype(np.int64)
+
+    # This is checked with integers because large values are not exact as floats.
+    if np.any(12*nside*nside != _npixel):
         raise ValueError("Illegal npixel (it must be 12*nside*nside)")
 
     if len(nside) == 1:
         return int(nside[0])
     else:
-        return nside.astype(np.int64)
+        return nside
 
 
 def nside_to_pixel_area(nside, degrees=True):
@@ -391,6 +394,9 @@ def order_to_nside(order):
     if np.any((order != np.int64(order)) | (order < 0) | (order > 29)):
         raise ValueError("Order must be integer, 0<=order<=29.")
 
+    if isinstance(order, (np.ndarray, np.integer)) and np.issubdtype(order.dtype, np.integer):
+        # Avoid overflows with smaller integer types.
+        order = order.astype(np.int64)
     return 2**order
 
 
@@ -468,8 +474,13 @@ def vector_to_angle(vec, lonlat=True, degrees=True):
         and in radians if degrees=False. Theta/phi are always in radians.
     """
     vec = np.atleast_1d(vec).reshape(-1, 3)
-    norm = np.sqrt(np.sum(np.square(vec), axis=1))
-    theta = np.arccos(vec[:, 2]/norm)
+    if not np.issubdtype(vec.dtype, np.floating):
+        vec = vec.astype(np.float64)
+    # Using arctan2 is accurate everywhere, while arccos loses precision near the poles.
+    rho = np.hypot(vec[:, 0], vec[:, 1])
+    theta = np.arctan2(rho, vec[:, 2])
+    # The direction of a zero-length vector is undefined.
+    theta[(rho == 0.0) & (vec[:, 2] == 0.0)] = np.nan
     phi = np.arctan2(vec[:, 1], vec[:, 0]) % (2.*np.pi)
     if lonlat:
         return thetaphi_to_lonlat(theta, phi, degrees=degrees)
@@ -547,6 +558,8 @@ def upgrade_pixel_ranges(nside, pixel_ranges, nside_upgrade):
 
     if nside_upgrade < nside:
         raise ValueError("The value for nside_upgrade must be >= nside.")
+    if nside_upgrade > max_nside:
+        raise ValueError("The value for nside_upgrade must be <= 2**29.")
 
     if (nside & (nside - 1)) > 0:
         raise ValueError("Input nside must be a power of two.")
@@ -686,6 +699,12 @@ def pixel_ranges_intersection(range_list):
     if len(arrays) < k:
         # at least one set is empty -> intersection with it is empty
         return np.empty((0, 2), dtype=np.int64)
+
+    # The computation below relies on the ranges of each set being disjoint.
+    arrays = [
+        pixel_ranges_union([a]) if np.any(a[1:, 0] < a[:-1, 1]) else a
+        for a in arrays
+    ]
 
     starts = np.concatenate([a[:, 0] for a in arrays])
     ends = np.concatenate([a[:, 1] for a in arrays])

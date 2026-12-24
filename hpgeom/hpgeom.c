@@ -22,6 +22,7 @@
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 
 #include <numpy/arrayobject.h>
+#include <float.h>
 #include <stdio.h>
 
 #include "thread_compat.h"
@@ -1107,10 +1108,17 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
     }
 
     int convert_back_to_ring = 0;
+    int warn_nonconvex = 0;
 
     NPY_BEGIN_ALLOW_THREADS
 
-    query_polygon(&hpx, vertices, fact, pixset, &status, err);
+    if (scheme == RING && polygon_needs_nest(&hpx, vertices)) {
+        convert_back_to_ring = 1;
+        healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
+        query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+    } else {
+        query_polygon(&hpx, vertices, fact, pixset, &status, err);
+    }
 
     if ((scheme == RING) && (!status) && (strstr(err, "require nest") != NULL)) {
         if (nside & (nside - 1)) {
@@ -1118,6 +1126,7 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
                      "Non-convex polygons are only supported if nside is a power of 2.");
         } else {
             convert_back_to_ring = 1;
+            warn_nonconvex = 1;
             healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
             status = 1;
             query_polygon(&hpx2, vertices, fact, pixset, &status, err);
@@ -1126,7 +1135,7 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
 
     NPY_END_ALLOW_THREADS
 
-    if (convert_back_to_ring) {
+    if (warn_nonconvex) {
         PyErr_WarnEx(PyExc_ResourceWarning,
                      "Non-convex polygon detected, which is only supported with nest ordering. "
                      "Result will be converted from nest->ring and sorted",
@@ -2276,6 +2285,10 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
         PyErr_SetString(PyExc_ValueError, "step must be positive.");
         goto fail;
     }
+    if (step > INT32_MAX) {
+        PyErr_SetString(PyExc_ValueError, "step is too large.");
+        goto fail;
+    }
 
     if (PyArray_NDIM((PyArrayObject *)pix_arr) > 1) {
         PyErr_SetString(PyExc_ValueError, "pix array must be at most 1D.");
@@ -2492,7 +2505,13 @@ PyDoc_STRVAR(vector_to_pixel_doc,
              "    z coordinates for vectors.\n" NEST_DOC_PAR N_THREADS_PAR
              "\n"
              "Returns\n"
-             "-------\n" PIX_DOC_PAR);
+             "-------\n" PIX_DOC_PAR
+             "\n"
+             "Raises\n"
+             "------\n"
+             "ValueError\n"
+             "    If vectors are not finite or have zero length, or arrays cannot be\n"
+             "    broadcast together.\n");
 
 // Core processing logic for vector_to_pixel - used by both single and multi-threaded paths
 static bool vector_to_pixel_iteration(NpyIter *iter, int nest, npy_intp start_idx,
@@ -2546,6 +2565,16 @@ static bool vector_to_pixel_iteration(NpyIter *iter, int nest, npy_intp start_id
             vec.x = *x;
             vec.y = *y;
             vec.z = *z;
+
+            // This is false if there are any NaNs.
+            double norm2 = vec.x * vec.x + vec.y * vec.y + vec.z * vec.z;
+            if (!(norm2 >= DBL_MIN && norm2 <= DBL_MAX)) {
+                snprintf(err, ERR_SIZE,
+                         "vector (%g, %g, %g) must be finite and have non-zero length", vec.x,
+                         vec.y, vec.z);
+                return false;
+            }
+
             *outpix = vec2pix(&hpx, &vec);
         }
     } while (iternext(iter));

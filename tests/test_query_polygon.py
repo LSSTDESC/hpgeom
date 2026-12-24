@@ -659,3 +659,24 @@ def test_query_polygon_many_vertices_crossing(lonlat, swap):
     vertices[[swap[0], swap[1]]] = vertices[[swap[1], swap[0]]]
     with pytest.raises(RuntimeError, match="Polygon is not simple"):
         hpgeom.query_polygon_vec(256, vertices)
+
+
+@pytest.mark.parametrize("size", [3.0, 0.1, 0.01, 0.001])
+def test_query_polygon_small_convex_ring(size):
+    """Small convex polygons should not be mistaken for non-convex polygons."""
+    rng = np.random.default_rng(12345)
+    for _ in range(100):
+        nvert = rng.integers(3, 7)
+        angle = np.linspace(0.0, 2*np.pi, nvert, endpoint=False) + rng.uniform(0.0, 2*np.pi)
+        lat_cen = rng.uniform(-60.0, 60.0)
+        lon = rng.uniform(20.0, 340.0) + size*np.cos(angle)/np.cos(np.deg2rad(lat_cen))
+        lat = lat_cen + size*np.sin(angle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            hpgeom.query_polygon(1000, lon, lat, nest=False)
+            pixels_ring = hpgeom.query_polygon(4096, lon, lat, nest=False)
+        pixels_nest = hpgeom.query_polygon(4096, lon, lat)
+        np.testing.assert_array_equal(
+            pixels_ring, np.sort(hpgeom.nest_to_ring(4096, pixels_nest))
+        )

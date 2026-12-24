@@ -77,7 +77,7 @@ int hpgeom_check_fact(healpix_info *hpx, long fact, char *err) {
     if (fact <= 0) {
         snprintf(err, ERR_SIZE, "Inclusive factor %ld must be positive.", fact);
         return 0;
-    } else if (fact * hpx->nside > MAX_NSIDE) {
+    } else if (fact > (MAX_NSIDE) / hpx->nside) {  // avoid overflow of fact * nside
         snprintf(err, ERR_SIZE, "Inclusive factor * nside must be <= %" PRId64, MAX_NSIDE);
         return 0;
     } else if ((hpx->scheme == NEST) & ((fact & (fact - 1)) > 0)) {
