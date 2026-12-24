@@ -165,7 +165,7 @@ This function returns pixels whose centers lie within a box if :code:`inclusive=
 The box is defined by all the points within :code:`[a0, a1]` and :code:`[b0, b1]`.
 The box will have boundaries in constant longitude/latitude, rather than great circle boundaries as with :code:`query_polygon()`.
 If :code:`a0 > a1` then the box will wrap around 360 degrees.
-If :code:`a0 == 0.0` and :code:`a1 == 360.0` then the box will contain points at all longitudes.
+If :code:`a1 - a0 >= 360.0` then the box will contain points at all longitudes.
 If :code:`b0 == 90.0` or :code:`b0 == -90.0` then the box will be an arc of a circle with the center at the north/south pole.
 The box definition is derived from lsst-sphgeom_.
 

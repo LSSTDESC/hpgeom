@@ -101,7 +101,7 @@ def _pos_in_ellipse(lon, lat, lon_0, lat_0, major, minor, alpha_deg):
     a = np.deg2rad(major)
     b = np.deg2rad(minor)
 
-    gamma = np.sqrt(a**2. - b**2.)
+    gamma = np.arccos(np.clip(np.cos(a)/np.cos(b), -1.0, 1.0))
     alpha = np.deg2rad(alpha_deg)
 
     F1_x = (np.cos(alpha)*np.sin(gamma)*np.cos(phi_0)*np.cos(theta_0)
@@ -417,3 +417,28 @@ def test_query_ellipse_badinputs():
     # Check resource warning
     with pytest.warns(ResourceWarning, match=r"natively supports nest ordering"):
         hpgeom.query_ellipse(1024, 0.0, 1.0, 0.5, 0.5, 0.0, nest=False)
+
+
+@pytest.mark.parametrize("major_minor", [(5.0, 1.0), (20.0, 10.0), (40.0, 5.0), (60.0, 30.0), (85.0, 60.0)])
+@pytest.mark.parametrize("alpha", [0.0, 90.0])
+def test_query_ellipse_large_axes(major_minor, alpha):
+    """Test that both axes of large ellipses have the requested lengths."""
+    nside = 1024
+    major, minor = major_minor
+
+    pixels = hpgeom.query_ellipse(nside, 0.0, 0.0, major, minor, alpha)
+
+    # The equator and the lon=0 meridian are the axes of the ellipse.
+    dist = np.linspace(0.0, 89.0, 5000)
+    zeros = np.zeros_like(dist)
+    in_lat = np.isin(hpgeom.angle_to_pixel(nside, zeros, dist), pixels)
+    in_lon = np.isin(hpgeom.angle_to_pixel(nside, dist, zeros), pixels)
+
+    if alpha == 0.0:
+        size_lat, size_lon = major, minor
+    else:
+        size_lat, size_lon = minor, major
+
+    atol = 2*hpgeom.max_pixel_radius(nside)
+    np.testing.assert_allclose(dist[in_lat].max(), size_lat, atol=atol)
+    np.testing.assert_allclose(dist[in_lon].max(), size_lon, atol=atol)

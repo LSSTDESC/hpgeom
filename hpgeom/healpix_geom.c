@@ -57,7 +57,16 @@ static const uint16_t ctab[] = {
 static const int jrll[] = {2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4};
 static const int jpll[] = {1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7};
 
-static inline int64_t isqrt(int64_t i) { return sqrt(((double)(i)) + 0.5); }
+static inline int64_t isqrt(int64_t i) {
+    int64_t res = (int64_t)sqrt(((double)(i)) + 0.5);
+    if (i < ((int64_t)(1) << 50)) return res;
+    // Large integers are not exactly represented as doubles, so correct the rounding.
+    if (res * res > i)
+        --res;
+    else if ((res + 1) * (res + 1) <= i)
+        ++res;
+    return res;
+}
 
 static inline int ilog2(int64_t arg) {
     int res = 0;
@@ -201,9 +210,10 @@ healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme) {
 
 int64_t ang2pix(healpix_info *hpx, double theta, double phi) {
     if ((theta < 0.01) || (theta > 3.14159 - 0.01)) {
-        return loc2pix(hpx, cos(theta), phi, 0.0, false);
-    } else {
+        // cos(theta) loses precision near the poles, so sin(theta) is used as well.
         return loc2pix(hpx, cos(theta), phi, sin(theta), true);
+    } else {
+        return loc2pix(hpx, cos(theta), phi, 0.0, false);
     }
 }
 
@@ -815,7 +825,8 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         for (int o = 0; o <= omax; o++) {
             base[o] = healpix_info_from_order(o, NEST);
             double dr = max_pixrad(&base[o]);  // safety distance
-            crpdr[o] = ((radius + dr) > HPG_PI) ? -1.0 : cos(radius + dr);
+            // Below -1 so that a pixel center at the antipode is never rejected.
+            crpdr[o] = ((radius + dr) >= HPG_PI) ? -2.0 : cos(radius + dr);
             crmdr[o] = ((radius - dr) < 0.) ? 1.0 : cos(radius - dr);
         }
 
@@ -1249,7 +1260,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
             double dr = max_pixrad(&base[o]);  // safety distance
 
             for (size_t i = 0; i < nv; i++) {
-                crlimit0[o]->data[i] = (rad[i] + dr > HPG_PI) ? -1.0 : cos(rad[i] + dr);
+                crlimit0[o]->data[i] = (rad[i] + dr >= HPG_PI) ? -2.0 : cos(rad[i] + dr);
                 crlimit1[o]->data[i] = (o == 0) ? cos(rad[i]) : crlimit1[0]->data[i];
                 crlimit2[o]->data[i] = (rad[i] - dr < 0.) ? 1.0 : cos(rad[i] - dr);
             }
@@ -1402,12 +1413,16 @@ static void poly_edge_init(poly_edge *e, const vec3 *a, const vec3 *b) {
 }
 
 /* Is the arc within angular distance dr of the unit vector v? */
-static inline bool poly_edge_near(const poly_edge *e, const vec3 *v, double cosdr,
+static inline bool poly_edge_near(const poly_edge *e, const vec3 *v, double chord2,
                                   double sindr) {
     if (vec3_dotprod(v, &e->ta) >= 0.0 && vec3_dotprod(v, &e->tb) >= 0.0) {
         return fabs(vec3_dotprod(v, &e->n)) <= sindr;
     }
-    return (vec3_dotprod(v, &e->a) >= cosdr) || (vec3_dotprod(v, &e->b) >= cosdr);
+    // Compare chord lengths because cos(dr) rounds to 1 for the smallest pixels.
+    vec3 da, db;
+    vec3_subtract(v, &e->a, &da);
+    vec3_subtract(v, &e->b, &db);
+    return (vec3_dotprod(&da, &da) <= chord2) || (vec3_dotprod(&db, &db) <= chord2);
 }
 
 /* Exact angular distance from v to the arc. */
@@ -1719,11 +1734,12 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     int omax = hpx->order + oplus;
 
     struct healpix_info base[MAX_ORDER + 1];
-    double cosdr[MAX_ORDER + 1], sindr[MAX_ORDER + 1];
+    double chord2[MAX_ORDER + 1], sindr[MAX_ORDER + 1];
     for (int o = 0; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         double dr = max_pixrad(&base[o]) * (1.0 + 1e-10) + 1e-15;  // safety distance
-        cosdr[o] = cos(dr);
+        double chord = 2.0 * sin(0.5 * dr);
+        chord2[o] = chord * chord;
         sindr[o] = sin(dr);
     }
 
@@ -1777,7 +1793,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         size_t my_off = esize, my_cnt = 0;
         for (size_t k = 0; k < node.par_cnt; k++) {
             size_t ie = elist[node.par_off + k];
-            if (poly_edge_near(&edges[ie], &v, cosdr[o], sindr[o]))
+            if (poly_edge_near(&edges[ie], &v, chord2[o], sindr[o]))
                 elist[my_off + my_cnt++] = ie;
         }
         esize = my_off + my_cnt;
@@ -1851,6 +1867,18 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
         normal->data[i].x *= flip;
         normal->data[i].y *= flip;
         normal->data[i].z *= flip;
+    }
+    if (nonconvex_reason == NULL) {
+        // Every corner turns the same way, but the edges may still cross if the polygon
+        // winds around more than once (e.g. a pentagram).  It winds only once if the
+        // vertices go around vertex 0 in order, all on the inner side of edge 0.
+        for (size_t i = 1; i < nv; i++) {
+            if (vec3_dotprod(&normal->data[i], &vv->data[0]) < -1e-14 ||
+                vec3_dotprod(&normal->data[0], &vv->data[i]) < -1e-14) {
+                nonconvex_reason = "Polygon is not convex.";
+                break;
+            }
+        }
     }
     if (nonconvex_reason != NULL) {
         if (hpx->scheme == RING) {
@@ -1926,20 +1954,20 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
 
     double cos_alpha = cos(alpha);
     double sin_alpha = sin(alpha);
-    double gamma2 = semi_major * semi_major - semi_minor * semi_minor;
-    double gamma, sin_gamma, cos_gamma;
-    // On some systems subtracting off two very small numbers can
-    // have floating point errors leading to gamma**2 values that are
-    // ever so slightly negative, leading to errors in sqrt.
-    if (gamma2 < HPG_EPSILON) {
-        gamma = 0.0;
-        sin_gamma = 0.0;
-        cos_gamma = 1.0;
+    // The distance gamma from the center to each focus is given by
+    //   cos(gamma) = cos(semi_major) / cos(semi_minor)
+    // which is written here with half-angles to be accurate for small ellipses.
+    // There is no such ellipse with semi_major >= pi/2, and so the flat approximation
+    // is used there.
+    double gamma;
+    if (semi_major < HPG_HALFPI) {
+        gamma = 2.0 * asin(sqrt(sin(0.5 * (semi_major + semi_minor)) *
+                                sin(0.5 * (semi_major - semi_minor)) / cos(semi_minor)));
     } else {
-        gamma = sqrt(gamma2);
-        sin_gamma = sin(gamma);
-        cos_gamma = cos(gamma);
+        gamma = sqrt((semi_major - semi_minor) * (semi_major + semi_minor));
     }
+    double sin_gamma = sin(gamma);
+    double cos_gamma = cos(gamma);
     double cos_phi = cos(ptg_phi);
     double cos_theta = cos(ptg_theta);
     double sin_phi = sin(ptg_phi);
@@ -2200,6 +2228,8 @@ void get_interpol(healpix_info *hpx, double ptg_theta, double ptg_phi, int64_t *
         i2 = i1 + 1;
         if (i1 < 0) {
             i1 += nr;
+        } else if (i1 >= nr) {  // phi == 2*pi
+            i1 -= nr;
         }
         if (i2 >= nr) {
             i2 -= nr;
@@ -2218,6 +2248,8 @@ void get_interpol(healpix_info *hpx, double ptg_theta, double ptg_phi, int64_t *
         i2 = i1 + 1;
         if (i1 < 0) {
             i1 += nr;
+        } else if (i1 >= nr) {  // phi == 2*pi
+            i1 -= nr;
         }
         if (i2 >= nr) {
             i2 -= nr;

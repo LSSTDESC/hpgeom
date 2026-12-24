@@ -632,3 +632,27 @@ def test_query_box_badinputs():
     # Check resource warning
     with pytest.warns(ResourceWarning, match=r"natively supports nest ordering"):
         hpgeom.query_box(1024, 0.0, 1.0, 0.0, 1.0, nest=False)
+
+
+@pytest.mark.parametrize("lons", [(-180.0, 180.0), (10.0, 370.0), (0.1, 360.1), (-360.0, 0.0), (0.0, 720.0)])
+@pytest.mark.parametrize("degrees", [True, False])
+@pytest.mark.parametrize("inclusive", [True, False])
+def test_query_box_full_circle_offset(lons, degrees, inclusive):
+    """Test boxes that cover all longitudes, without starting at 0."""
+    pixels_ref = hpgeom.query_box(64, 0.0, 360.0, -10.0, 10.0, inclusive=inclusive)
+    assert pixels_ref.size > 0
+
+    args = [lons[0], lons[1], -10.0, 10.0]
+    if not degrees:
+        args = np.deg2rad(args)
+
+    pixels = hpgeom.query_box(64, *args, degrees=degrees, inclusive=inclusive)
+    np.testing.assert_array_equal(pixels, pixels_ref)
+
+
+def test_query_box_almost_full_circle():
+    """Test that boxes that nearly cover all longitudes still have a gap."""
+    pixels_ref = hpgeom.query_box(64, 0.0, 360.0, -10.0, 10.0)
+    pixels = hpgeom.query_box(64, -179.0, 179.0, -10.0, 10.0)
+    lon, _ = hpgeom.pixel_to_angle(64, pixels_ref)
+    np.testing.assert_array_equal(pixels, pixels_ref[np.abs(lon - 180.0) >= 1.0])

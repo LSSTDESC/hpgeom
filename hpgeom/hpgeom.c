@@ -37,7 +37,7 @@ typedef struct {
     int lonlat;
     int nest;
     int degrees;
-    int step;
+    int64_t step;
     void *data0;
     void *data1;
     char err[ERR_SIZE];
@@ -934,7 +934,8 @@ PyDoc_STRVAR(query_polygon_doc,
              "    If vertices are out of range.\n"
              "RuntimeError\n"
              "    If polygon does not have at least 3 vertices, or polygon is not simple\n"
-             "    (edges cross), or there is an internal error.\n"
+             "    (edges cross), or polygon is non-convex and nside is not a power of 2,\n"
+             "    or there is an internal error.\n"
              "\n"
              "Notes\n"
              "-----\n"
@@ -1093,11 +1094,16 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
 
     query_polygon(&hpx, vertices, fact, pixset, &status, err);
 
-    if ((scheme == RING) & (!status) & (strstr(err, "require nest") != NULL)) {
-        convert_back_to_ring = 1;
-        healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
-        status = 1;
-        query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+    if ((scheme == RING) && (!status) && (strstr(err, "require nest") != NULL)) {
+        if (nside & (nside - 1)) {
+            snprintf(err, ERR_SIZE,
+                     "Non-convex polygons are only supported if nside is a power of 2.");
+        } else {
+            convert_back_to_ring = 1;
+            healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
+            status = 1;
+            query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+        }
     }
 
     NPY_END_ALLOW_THREADS
@@ -1328,7 +1334,7 @@ PyDoc_STRVAR(
     "otherwise [theta, phi] (in degrees if lonlat=True and degrees=True, otherwise\n"
     "radians). The box will have boundaries in constant longitude/latitude, rather\n"
     "than great circle boundaries as with query_polygon. If a0 > a1 then the box will\n"
-    "wrap around 360 degrees. If a0 == 0.0 and a1 == 360.0 then the box will contain\n"
+    "wrap around 360 degrees. If a1 - a0 >= 360.0 then the box will contain\n"
     "points at all longitudes. If b0 == 90.0 or -90.0 then the box will be an arc\n"
     "of a circle with the center at the north/south pole. If the ``query_frame`` and\n"
     "``pixel_frame`` are not the same then the query parameters will be rotated such\n"
@@ -1366,6 +1372,12 @@ PyDoc_STRVAR(
     "For inclusive=True, the algorithm may return some pixels which do not overlap\n"
     "with the box. Higher fact values result in fewer false positives at the\n"
     "expense of increased run time.\n");
+
+// Does the longitude range cover (at least) the full circle?  The small tolerance allows
+// for rounding in the difference.
+static bool is_full_circle(double lon0, double lon1, double circle) {
+    return (lon1 - lon0) >= circle * (1.0 - 1e-14);
+}
 
 static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwargs) {
     int64_t nside;
@@ -1421,7 +1433,7 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
     double theta0, theta1, phi0, phi1;
     bool full_lon = false;
     if (lonlat) {
-        if (a0 == 0.0 && a1 == 360.0) full_lon = true;
+        full_lon = is_full_circle(a0, a1, degrees ? 360.0 : HPG_TWO_PI);
         if (b0 > b1) {
             PyErr_SetString(PyExc_ValueError, "b1/lat1 must be >= b0/lat0.");
             goto fail;
@@ -1436,7 +1448,7 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             goto fail;
         }
     } else {
-        if (b0 == 0.0 && b1 == HPG_TWO_PI) full_lon = true;
+        full_lon = is_full_circle(b0, b1, HPG_TWO_PI);
         if (a0 > a1) {
             PyErr_SetString(PyExc_ValueError, "a1/colatitude1 must be <= a0/colatitude0.");
             goto fail;
@@ -2099,7 +2111,7 @@ PyDoc_STRVAR(
     "    compatible, or step is not positive.\n");
 
 // Core processing logic for boundaries - used by both single and multi-threaded paths
-static bool boundaries_iteration(NpyIter *iter, int lonlat, int nest, int degrees, long step,
+static bool boundaries_iteration(NpyIter *iter, int lonlat, int nest, int degrees, int64_t step,
                                  double *as, double *bs, npy_intp start_idx, npy_intp end_idx,
                                  char *err) {
     NpyIter_IterNextFunc *iternext;
@@ -2201,7 +2213,7 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
     int lonlat = 1;
     int nest = 1;
     int degrees = 1;
-    long step = 1;
+    long long step = 1;
     int n_threads = 1;
     static char *kwlist[] = {"nside", "pix",     "step",      "lonlat",
                              "nest",  "degrees", "n_threads", NULL};

@@ -167,3 +167,14 @@ def test_bad_nsides():
 
     with pytest.raises(ValueError, match=r"Illegal nside value"):
         hpgeom.nside_to_resolution(np.array([-1, 1024]))
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32, np.int64])
+def test_nside_to_npixel_small_dtypes(dtype):
+    """Test that smaller integer types do not overflow."""
+    nsides = [2**14, 2**20, 2**29]
+    npixels = [12*nside*nside for nside in nsides]
+
+    np.testing.assert_array_equal(hpgeom.nside_to_npixel(np.array(nsides, dtype=dtype)), npixels)
+    for nside, npixel in zip(nsides, npixels):
+        assert hpgeom.nside_to_npixel(dtype(nside)) == npixel

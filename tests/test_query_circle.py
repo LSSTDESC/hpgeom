@@ -288,3 +288,36 @@ def test_query_circle_badinputs():
     with pytest.raises(TypeError, match=r"integer"):
         # Illegal fact (must be integer)
         hpgeom.query_circle(2048, 0.0, 0.0, 1.0, inclusive=True, nest=False, fact=3.5)
+
+
+@pytest.mark.parametrize("lonlat", [(0.0, 0.0),
+                                    (90.0, 0.0),
+                                    (45.0, np.rad2deg(np.arcsin(2./3.))),
+                                    (10.0, 3.0)])
+@pytest.mark.parametrize("radius", [100.0, 140.0, 150.0, 170.0, 179.0])
+@pytest.mark.parametrize("nest", [True, False])
+def test_query_circle_large(lonlat, radius, nest):
+    """Test large circles, including those centered opposite to a low-order pixel center."""
+    nside = 64
+    lon, lat = lonlat
+
+    pixels = np.arange(hpgeom.nside_to_npixel(nside))
+    vec = np.stack(hpgeom.pixel_to_vector(nside, pixels, nest=nest), axis=1)
+    cen = hpgeom.angle_to_vector(lon, lat)
+    dist = np.arctan2(np.linalg.norm(np.cross(vec, cen), axis=1), vec @ cen)
+    inside = pixels[dist <= np.deg2rad(radius)]
+
+    np.testing.assert_array_equal(hpgeom.query_circle(nside, lon, lat, radius, nest=nest), inside)
+
+    pixels_inclusive = hpgeom.query_circle(nside, lon, lat, radius, nest=nest, inclusive=True)
+    assert np.all(np.isin(inside, pixels_inclusive))
+
+
+def test_query_circle_nan():
+    """Test that nan parameters raise."""
+    with pytest.raises(ValueError, match=r"lon = .* is not finite"):
+        hpgeom.query_circle(1024, np.nan, 0.0, 1.0)
+    with pytest.raises(ValueError, match=r"lat = .* out of range"):
+        hpgeom.query_circle(1024, 0.0, np.nan, 1.0)
+    with pytest.raises(ValueError, match=r"Radius must be positive"):
+        hpgeom.query_circle(1024, 0.0, 0.0, np.nan)

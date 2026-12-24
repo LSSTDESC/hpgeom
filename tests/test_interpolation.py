@@ -286,3 +286,32 @@ def test_interpolation_bad_coords(n_threads):
             lonlat=False,
             n_threads=n_threads,
         )
+
+
+@pytest.mark.parametrize("nside", [1, 4, 32, 1024, 100])
+def test_interpolation_weights_phi_two_pi(nside):
+    """Test that phi = 2*pi gives the same interpolation as phi = 0."""
+    # The centers of all the rings, and in between.
+    ring = np.arange(1, 4*nside)
+    z = np.where(
+        ring < nside,
+        1 - ring**2/(3*nside**2),
+        np.where(ring > 3*nside, (4*nside - ring)**2/(3*nside**2) - 1, 4/3 - 2*ring/(3*nside)),
+    )
+    theta = np.arccos(z)
+    theta = np.concatenate((theta, 0.5*(theta[1:] + theta[: -1])))
+
+    pixels0, weights0 = hpgeom.get_interpolation_weights(
+        nside, theta, np.zeros_like(theta), nest=False, lonlat=False
+    )
+    pixels1, weights1 = hpgeom.get_interpolation_weights(
+        nside, theta, np.full_like(theta, 2*np.pi), nest=False, lonlat=False
+    )
+
+    # Rounding may shift which pixels have zero weight, so compare interpolated values.
+    m = np.random.default_rng(12345).uniform(size=hpgeom.nside_to_npixel(nside))
+    np.testing.assert_allclose(
+        np.sum(m[pixels1]*weights1, axis=1),
+        np.sum(m[pixels0]*weights0, axis=1),
+        atol=1e-10,
+    )

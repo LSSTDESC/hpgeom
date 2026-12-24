@@ -48,11 +48,12 @@ int hpgeom_check_nside(int64_t nside, Scheme scheme, char *err) {
 int hpgeom_check_theta_phi(double theta, double phi, char *err) {
     err[0] = '\0';
 
-    if (theta < 0.0 || theta > HPG_PI) {
+    // These comparisons are written such that NaN is out of range.
+    if (!(theta >= 0.0 && theta <= HPG_PI)) {
         snprintf(err, ERR_SIZE, "colatitude (theta) = %g out of range [0, pi]", theta);
         return 0;
     }
-    if (phi < 0 || phi > HPG_TWO_PI) {
+    if (!(phi >= 0.0 && phi <= HPG_TWO_PI)) {
         snprintf(err, ERR_SIZE, "longitude (phi) = %g out of range [0, 2*pi]", phi);
         return 0;
     }
@@ -89,7 +90,7 @@ int hpgeom_check_fact(healpix_info *hpx, long fact, char *err) {
 int hpgeom_check_radius(double radius, char *err) {
     err[0] = '\0';
 
-    if (radius <= 0) {
+    if (!(radius > 0)) {
         snprintf(err, ERR_SIZE, "Radius must be positive.");
         return 0;
     }
@@ -100,11 +101,11 @@ int hpgeom_check_radius(double radius, char *err) {
 int hpgeom_check_semi(double semi_major, double semi_minor, char *err) {
     err[0] = '\0';
 
-    if (semi_major <= 0) {
+    if (!(semi_major > 0)) {
         snprintf(err, ERR_SIZE, "Semi-major axis must be positive.");
         return 0;
     }
-    if (semi_minor <= 0) {
+    if (!(semi_minor > 0)) {
         snprintf(err, ERR_SIZE, "Semi-minor axis must be positive.");
         return 0;
     }
@@ -120,6 +121,11 @@ int hpgeom_lonlat_to_thetaphi(double lon, double lat, double *theta, double *phi
                               char *err) {
     err[0] = '\0';
 
+    if (!isfinite(lon)) {
+        snprintf(err, ERR_SIZE, "lon = %g is not finite", lon);
+        return 0;
+    }
+
     if (degrees) {
         lon = fmodulo(lon * HPG_D2R, HPG_TWO_PI);
         lat = lat * HPG_D2R;
@@ -127,7 +133,7 @@ int hpgeom_lonlat_to_thetaphi(double lon, double lat, double *theta, double *phi
         lon = fmodulo(lon, HPG_TWO_PI);
     }
 
-    if (lat < -HPG_HALFPI || lat > HPG_HALFPI) {
+    if (!(lat >= -HPG_HALFPI && lat <= HPG_HALFPI)) {
         if (degrees) {
             snprintf(err, ERR_SIZE, "lat = %g out of range [-90, 90]", lat * HPG_R2D);
         } else {

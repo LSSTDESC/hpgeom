@@ -264,3 +264,34 @@ def test_angle_to_pixel_bad_coords(n_threads):
             lonlat=False,
             n_threads=n_threads,
         )
+
+
+@pytest.mark.parametrize("nside", [2**10, 2**20, 2**25, 2**29])
+@pytest.mark.parametrize("nest", [True, False])
+def test_angle_to_pixel_near_poles(nside, nest):
+    """Test that pixels right around the poles round-trip."""
+    npixel = hpgeom.nside_to_npixel(nside)
+    pixels = np.concatenate((np.arange(20_000), npixel - 1 - np.arange(20_000)))
+    if nest:
+        pixels = hpgeom.ring_to_nest(nside, pixels)
+
+    theta, phi = hpgeom.pixel_to_angle(nside, pixels, nest=nest, lonlat=False)
+    np.testing.assert_array_equal(
+        hpgeom.angle_to_pixel(nside, theta, phi, nest=nest, lonlat=False),
+        pixels,
+    )
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_angle_to_pixel_not_finite(bad):
+    """Test that non-finite angles raise."""
+    for degrees in [True, False]:
+        with pytest.raises(ValueError, match=r"lon = .* is not finite"):
+            hpgeom.angle_to_pixel(1024, bad, 0.0, degrees=degrees)
+        with pytest.raises(ValueError, match=r"lat = .* out of range"):
+            hpgeom.angle_to_pixel(1024, 0.0, bad, degrees=degrees)
+
+    with pytest.raises(ValueError, match=r"colatitude \(theta\) = .* out of range"):
+        hpgeom.angle_to_pixel(1024, bad, 0.0, lonlat=False)
+    with pytest.raises(ValueError, match=r"longitude \(phi\) = .* out of range"):
+        hpgeom.angle_to_pixel(1024, 0.0, bad, lonlat=False)

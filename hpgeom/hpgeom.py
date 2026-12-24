@@ -209,7 +209,7 @@ def query_polygon_vec(
         If vertices are out of range.
     RuntimeError
         If polygon does not have at least 3 vertices, or polygon is not simple (edges cross),
-        or there is an internal error.
+        or polygon is non-convex and nside is not a power of 2, or there is an internal error.
 
     Notes
     -----
@@ -255,6 +255,9 @@ def nside_to_npixel(nside):
     _nside = np.atleast_1d(nside)
     if np.any((_nside < 0) | (_nside > max_nside)):
         raise ValueError("Illegal nside value (must be 0 <= nside <= 2**29)")
+    if isinstance(nside, (np.ndarray, np.integer)) and np.issubdtype(nside.dtype, np.integer):
+        # Avoid overflows with smaller integer types.
+        nside = nside.astype(np.int64)
     return 12*nside*nside
 
 
@@ -554,7 +557,8 @@ def upgrade_pixel_ranges(nside, pixel_ranges, nside_upgrade):
     if _pixel_ranges.ndim != 2 or _pixel_ranges.shape[1] != 2:
         raise ValueError("Input pixel_ranges must be of shape (N, 2).")
 
-    if np.min(pixel_ranges.ravel()) < 0 or np.max(pixel_ranges.ravel()) >= nside_to_npixel(nside):
+    # The ranges are half-open, so the end of a range may be equal to npixel.
+    if np.any(_pixel_ranges < 0) or np.any(_pixel_ranges > nside_to_npixel(nside)):
         raise ValueError("Input pixels/ranges out of range.")
 
     bit_shift = 2*int(np.round(np.log2(nside_upgrade / nside)))
