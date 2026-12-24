@@ -349,6 +349,51 @@ def test_query_circle_inclusive_ring_near_pole(nside, south):
             assert np.all(np.isin(overlap, pixels))
 
 
+@pytest.mark.parametrize("nside", [100, 2**10])
+def test_query_circle_inclusive_ring_edge(nside):
+    """Test inclusive circles that end close to the center of a ring of pixels.
+
+    The rings which are just outside of the circle must be skipped, without losing any of
+    the pixels that overlap with the circle.
+    """
+    rng = np.random.RandomState(12345)
+    fact = 4
+
+    # The distance from a ring to the edge of the circle, such that the ring is just
+    # inside/outside of the largest possible distance of an overlapping pixel.
+    max_pixrad = hpgeom.max_pixel_radius(nside, degrees=False)
+    for offset in [-1e-3, -1e-6, 1e-6, 1e-3]:
+        for _ in range(10):
+            pixel = rng.randint(hpgeom.nside_to_npixel(nside))
+            theta_ring, _ = hpgeom.pixel_to_angle(nside, pixel, nest=False, lonlat=False)
+            radius = rng.uniform(2.0, 30.0)/nside
+            sign = 1 if theta_ring < np.pi/2. else -1
+            theta = theta_ring + sign*(radius + max_pixrad*(1.0 + offset))
+            phi = rng.uniform(0.0, 2.*np.pi)
+
+            # All of the pixels with a sub-pixel center in the circle must be included.
+            sub_pixels = hpgeom.query_circle(
+                nside*fact, theta, phi, radius, nest=False, lonlat=False,
+            )
+            sub_theta, sub_phi = hpgeom.pixel_to_angle(
+                nside*fact, sub_pixels, nest=False, lonlat=False,
+            )
+            overlap = np.unique(
+                hpgeom.angle_to_pixel(nside, sub_theta, sub_phi, nest=False, lonlat=False)
+            )
+
+            pixels = hpgeom.query_circle(
+                nside, theta, phi, radius, inclusive=True, fact=fact, nest=False, lonlat=False,
+            )
+            assert np.all(np.isin(overlap, pixels))
+
+            # And no pixels can be further away than the maximum pixel radius.
+            vec = np.stack(hpgeom.pixel_to_vector(nside, pixels, nest=False), axis=1)
+            cen = hpgeom.angle_to_vector(theta, phi, lonlat=False)
+            dist = np.arctan2(np.linalg.norm(np.cross(vec, cen), axis=1), vec @ cen)
+            assert np.all(dist < radius + max_pixrad + 1e-10)
+
+
 def test_query_circle_nan():
     """Test that nan parameters raise."""
     with pytest.raises(ValueError, match=r"lon = .* is not finite"):

@@ -831,7 +831,8 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
                 double x = (cosrbig - z * z0) * xa;
                 double ysq = 1 - z * z - x * x;
                 if (ysq <= 0) {  // no intersection, ring completely inside or outside
-                    fullcircle = (fct != 1);
+                    // The ring is outside if x > 0, and no pixels need to be checked.
+                    fullcircle = (fct != 1) && (x < 0);
                     dphi = fullcircle ? HPG_PI - 1e-15 : 0;
                 } else {
                     dphi = atan2(sqrt(ysq), x);
