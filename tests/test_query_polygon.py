@@ -637,3 +637,25 @@ def test_query_polygon_nonconvex_inclusive_vertices(order):
         lat = lat0 + size*np.array([0.0, 0.0, 2.0, 0.5, 2.0])
         pixels = hpgeom.query_polygon(nside, lon, lat, inclusive=True, fact=1)
         assert np.all(np.isin(hpgeom.angle_to_pixel(nside, lon, lat), pixels))
+
+
+@pytest.mark.parametrize("lonlat", [(20.0, 30.0), (0.0, 0.0), (0.0, 90.0), (0.0, -90.0)])
+@pytest.mark.parametrize("swap", [(10, 12), (0, 150), (100, 299), (298, 0)])
+def test_query_polygon_many_vertices_crossing(lonlat, swap):
+    """Crossing edges are found anywhere in polygons with many vertices."""
+    nvert = 300
+    angle = np.linspace(0.0, 2*np.pi, nvert, endpoint=False)
+    radius = np.where(np.arange(nvert) % 2 == 0, 0.2, 0.19)
+
+    cen = hpgeom.angle_to_vector(*lonlat)
+    e1 = np.cross(cen, [0.36, 0.48, 0.8])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(cen, e1)
+    vertices = cen + (radius*np.cos(angle))[:, None]*e1 + (radius*np.sin(angle))[:, None]*e2
+    vertices /= np.linalg.norm(vertices, axis=1)[:, None]
+
+    assert hpgeom.query_polygon_vec(256, vertices).size > 0
+
+    vertices[[swap[0], swap[1]]] = vertices[[swap[1], swap[0]]]
+    with pytest.raises(RuntimeError, match="Polygon is not simple"):
+        hpgeom.query_polygon_vec(256, vertices)

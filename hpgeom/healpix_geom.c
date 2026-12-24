@@ -586,7 +586,7 @@ void get_ring_info_small(healpix_info *hpx, int64_t ring, int64_t *startpix, int
     }
 }
 
-inline double cosdist_zphi(double z1, double phi1, double z2, double phi2) {
+static inline double cosdist_zphi(double z1, double phi1, double z2, double phi2) {
     return z1 * z2 + cos(phi1 - phi2) * sqrt((1.0 - z1 * z1) * (1.0 - z2 * z2));
 }
 
@@ -1248,7 +1248,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
         // TODO: ignore all disks with radius>=pi
 
         struct healpix_info base[MAX_ORDER + 1];
-        for (int o = 0; o <= MAX_ORDER; o++) {  // prepare data at the required orders
+        for (int o = 0; o <= omax; o++) {  // prepare data at the required orders
             base[o] = healpix_info_from_order(o, NEST);
             crlimit0[o] = dblarr_new(nv, status, err);
             if (!*status) goto cleanup_nest;
@@ -1347,6 +1347,17 @@ typedef struct poly_edge {
     vec3 c;              /* normalized mid, center of bounding cap */
     double cos_h, sin_h; /* cos/sin of the half-length of the arc */
 } poly_edge;
+
+/* The z extent of an edge, used to find pairs of edges which may cross. */
+typedef struct poly_zrange {
+    double lo, hi;
+    size_t edge;
+} poly_zrange;
+
+static int poly_zrange_compare(const void *a, const void *b) {
+    double lo_a = ((const poly_zrange *)a)->lo, lo_b = ((const poly_zrange *)b)->lo;
+    return (lo_a > lo_b) - (lo_a < lo_b);
+}
 
 typedef struct poly_node {
     int64_t pix;
@@ -1623,6 +1634,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     vec3 *vv = NULL;
     poly_edge *edges = NULL;
     size_t *elist = NULL;
+    poly_zrange *zranges = NULL;
     poly_nodestack stk = {0, 0, NULL};
 
     if (hpx->scheme == RING) {
@@ -1695,10 +1707,34 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     }
     for (size_t i = 0; i < ne; i++) poly_edge_init(&edges[i], &vv[i], &vv[(i + 1) % nv]);
 
-    /* Simplicity: no two non-adjacent edges may cross. */
+    /*
+     * Simplicity: no two non-adjacent edges may cross.  With the edges sorted by the lower
+     * limit in z of their bounding caps, each edge only has to be compared to the edges that
+     * follow until they start above its upper limit.
+     */
+    zranges = (poly_zrange *)malloc(ne * sizeof(poly_zrange));
+    if (zranges == NULL) {
+        snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+        *status = 0;
+        goto cleanup;
+    }
     for (size_t i = 0; i < ne; i++) {
-        for (size_t j = i + 2; j < ne; j++) {
-            if (i == 0 && j == ne - 1) continue;  // adjacent through the closure
+        const poly_edge *e = &edges[i];
+        double theta = atan2(sqrt(e->c.x * e->c.x + e->c.y * e->c.y), e->c.z);
+        double half = atan2(e->sin_h, e->cos_h);
+        zranges[i].lo = (theta + half < HPG_PI) ? cos(theta + half) - 1e-14 : -2.0;
+        zranges[i].hi = (theta - half > 0.0) ? cos(theta - half) + 1e-14 : 2.0;
+        zranges[i].edge = i;
+    }
+    qsort(zranges, ne, sizeof(poly_zrange), poly_zrange_compare);
+    for (size_t k = 0; k < ne; k++) {
+        for (size_t l = k + 1; l < ne && zranges[l].lo <= zranges[k].hi; l++) {
+            size_t i = zranges[k].edge, j = zranges[l].edge;
+            if (i > j) {
+                i = zranges[l].edge;
+                j = zranges[k].edge;
+            }
+            if (j == i + 1 || (i == 0 && j == ne - 1)) continue;  // adjacent
             if (poly_edges_intersect(&edges[i], &edges[j])) {
                 snprintf(err, ERR_SIZE, "Polygon is not simple (edges %zu and %zu cross).", i,
                          j);
@@ -1819,6 +1855,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
 cleanup:
     if (vv != NULL) free(vv);
     if (edges != NULL) free(edges);
+    if (zranges != NULL) free(zranges);
     if (elist != NULL) free(elist);
     if (stk.data != NULL) free(stk.data);
 }
@@ -2081,10 +2118,24 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     struct healpix_info base[MAX_ORDER + 1];
     double dr[MAX_ORDER + 1];
     double sdr[MAX_ORDER + 1];
+    // Limits on the cosine of the colatitude for which a pixel is certainly outside or
+    // inside the colatitude range.  These have a margin for rounding, and the exact
+    // (and slower) test is only necessary for pixels between these limits.
+    const double margin = 1e-14;
+    double cos_out0[MAX_ORDER + 1], cos_out1[MAX_ORDER + 1];
+    double cos_in0[MAX_ORDER + 1], cos_in1[MAX_ORDER + 1];
     for (int o = 0; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         dr[o] = max_pixrad(&base[o]);  // safety distance
         sdr[o] = sin(dr[o]);           // dr[o] < pi/2 always
+
+        double lo = ptg_theta0 - dr[o], hi = ptg_theta1 + dr[o];
+        cos_out0[o] = (lo > 0.0) ? cos(lo) + margin : 2.0;
+        cos_out1[o] = (hi < HPG_PI) ? cos(hi) - margin : -2.0;
+        lo = ptg_theta0 + dr[o];
+        hi = ptg_theta1 - dr[o];
+        cos_in0[o] = (lo < hi) ? cos(lo) - margin : -2.0;
+        cos_in1[o] = (lo < hi) ? cos(hi) + margin : 2.0;
     }
 
     stk = i64stack_new(2 * (12 + 3 * omax), status, err);
@@ -2114,27 +2165,32 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
         vec3 pv = pix2vec(&base[o], pix);
         double v[3] = {pv.x, pv.y, pv.z};
 
-        /* Colatitude relative to the box pole p. */
-        double cx = p[1] * v[2] - p[2] * v[1];
-        double cy = p[2] * v[0] - p[0] * v[2];
-        double cz = p[0] * v[1] - p[1] * v[0];
-        double pix_theta =
-            atan2(sqrt(cx * cx + cy * cy + cz * cz), p[0] * v[0] + p[1] * v[1] + p[2] * v[2]);
-
         int zone_theta = 0, zone_phi = 0;
 
-        /* Check in the colatitude (theta) direction */
-        /* Note that the Box shape is inclusive of boundaries. */
-        double tmdr = pix_theta - dr[o], tpdr = pix_theta + dr[o];
-        if (tpdr >= (ptg_theta0 - HPG_EPSILON) && tmdr <= (ptg_theta1 + HPG_EPSILON)) {
-            // Check if completely inside
-            if (tmdr >= (ptg_theta0 - HPG_EPSILON) && tpdr <= (ptg_theta1 + HPG_EPSILON)) {
-                zone_theta = 3;
-            } else if (pix_theta >= (ptg_theta0 - HPG_EPSILON) &&
-                       pix_theta <= (ptg_theta1 + HPG_EPSILON)) {
-                zone_theta = 2;
-            } else {
-                zone_theta = 1;
+        double cos_theta = p[0] * v[0] + p[1] * v[1] + p[2] * v[2];
+        if (cos_theta > cos_out0[o] || cos_theta < cos_out1[o]) continue;
+        if (cos_theta < cos_in0[o] && cos_theta > cos_in1[o]) {
+            zone_theta = 3;
+        } else {
+            /* Colatitude relative to the box pole p. */
+            double cx = p[1] * v[2] - p[2] * v[1];
+            double cy = p[2] * v[0] - p[0] * v[2];
+            double cz = p[0] * v[1] - p[1] * v[0];
+            double pix_theta = atan2(sqrt(cx * cx + cy * cy + cz * cz), cos_theta);
+
+            /* Check in the colatitude (theta) direction */
+            /* Note that the Box shape is inclusive of boundaries. */
+            double tmdr = pix_theta - dr[o], tpdr = pix_theta + dr[o];
+            if (tpdr >= (ptg_theta0 - HPG_EPSILON) && tmdr <= (ptg_theta1 + HPG_EPSILON)) {
+                // Check if completely inside
+                if (tmdr >= (ptg_theta0 - HPG_EPSILON) && tpdr <= (ptg_theta1 + HPG_EPSILON)) {
+                    zone_theta = 3;
+                } else if (pix_theta >= (ptg_theta0 - HPG_EPSILON) &&
+                           pix_theta <= (ptg_theta1 + HPG_EPSILON)) {
+                    zone_theta = 2;
+                } else {
+                    zone_theta = 1;
+                }
             }
         }
 
