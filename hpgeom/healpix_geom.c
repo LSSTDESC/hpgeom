@@ -1290,6 +1290,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
 
         for (int64_t iz = irmin; iz <= irmax; iz++) {
             double z = ring2z(hpx, iz);
+            double sth = ring2sth(hpx, iz);  // 1 - z * z is inaccurate near the poles
             int64_t ipix1, nr;
             bool shifted;
             get_ring_info_small(hpx, iz, &ipix1, &nr, &shifted);
@@ -1299,7 +1300,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             if (!*status) goto cleanup_ring;
             for (size_t j = 0; j < counter; j++) {
                 double x = (cosrbig->data[j] - z * z0->data[j]) * xa->data[j];
-                double ysq = 1.0 - z * z - x * x;
+                double ysq = sth * sth - x * x;
                 if (ysq > 0) {
                     double dphi = atan2(sqrt(ysq), x);
                     int64_t ip_lo =

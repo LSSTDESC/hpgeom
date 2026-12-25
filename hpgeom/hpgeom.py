@@ -473,9 +473,8 @@ def vector_to_angle(vec, lonlat=True, degrees=True):
         (if lonlat=False). Longitude/latitude will be in degrees if degrees=True
         and in radians if degrees=False. Theta/phi are always in radians.
     """
-    vec = np.atleast_1d(vec).reshape(-1, 3)
-    if not np.issubdtype(vec.dtype, np.floating):
-        vec = vec.astype(np.float64)
+    # In lower precision the angles may round to be out of range.
+    vec = np.atleast_1d(vec).reshape(-1, 3).astype(np.float64)
     # Using arctan2 is accurate everywhere, while arccos loses precision near the poles.
     rho = np.hypot(vec[:, 0], vec[:, 1])
     theta = np.arctan2(rho, vec[:, 2])
@@ -644,8 +643,10 @@ def pixel_ranges_union(range_list):
     pixel_ranges_union : `np.ndarray` (M,2)
         Normalized union of input pixel ranges.
     """
+    # Mixed integer types would otherwise be converted to floating point.
+    arrays = [np.asarray(a, dtype=np.int64) for a in range_list]
     # Remove empty lists.
-    arrays = [a for a in range_list if a.size]
+    arrays = [a for a in arrays if a.size]
     if not arrays:
         return np.empty((0, 2), dtype=np.int64)
 
@@ -696,7 +697,9 @@ def pixel_ranges_intersection(range_list):
     if k == 0:
         return np.empty((0, 2), dtype=np.int64)
 
-    arrays = [a for a in range_list if a.size]
+    # Mixed integer types would otherwise be converted to floating point.
+    arrays = [np.asarray(a, dtype=np.int64) for a in range_list]
+    arrays = [a for a in arrays if a.size]
     if len(arrays) < k:
         # at least one set is empty -> intersection with it is empty
         return np.empty((0, 2), dtype=np.int64)

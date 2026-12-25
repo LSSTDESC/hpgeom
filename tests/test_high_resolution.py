@@ -166,6 +166,34 @@ def test_polygon_ring_limits(nside, theta_cen, inclusive):
             np.testing.assert_array_equal(pixels, expected)
 
 
+@pytest.mark.parametrize("order", [23, 24, 25])
+@pytest.mark.parametrize("south", [False, True])
+def test_polygon_ring_near_pole(order, south):
+    """Test ring polygons close to the poles, where 1 - z*z loses precision."""
+    nside = 2**order
+    rng = np.random.RandomState(12345)
+
+    for i in range(1000):
+        # Make convex polygons in the plane tangent to the pole.
+        radius = rng.uniform(2.0, 40.0)/nside
+        offset = radius*rng.uniform(0.0, 3.0)
+        angles = np.arange(5)*2.*np.pi/5. + rng.uniform(0.0, 1.0, size=5)
+        x = offset + radius*np.cos(angles)
+        y = radius*np.sin(angles)
+        theta = np.hypot(x, y)
+        if south:
+            theta = np.pi - theta
+        phi = np.arctan2(y, x) % (2.*np.pi)
+
+        pixels_nest = hpgeom.query_polygon(nside, theta, phi, lonlat=False)
+        pixels_ring = hpgeom.query_polygon(nside, theta, phi, lonlat=False, nest=False)
+
+        np.testing.assert_array_equal(
+            pixels_ring,
+            np.sort(hpgeom.nest_to_ring(nside, pixels_nest)),
+        )
+
+
 @pytest.mark.parametrize("order", [24, 26, 29])
 @pytest.mark.parametrize("south", [False, True])
 def test_interpolation_weights_near_pole(order, south):
