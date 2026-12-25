@@ -267,26 +267,6 @@ def test_interpolation_bad_coords(n_threads):
             n_threads=n_threads,
         )
 
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.get_interpolation_weights(
-            2048,
-            np.full(20_000, 0.0),
-            np.full(20_000, -0.1),
-            lonlat=False,
-            n_threads=n_threads,
-        )
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.get_interpolation_weights(
-            2048,
-            np.full(20_000, 0.0),
-            np.full(20_000, 2*np.pi + 0.1),
-            lonlat=False,
-            n_threads=n_threads,
-        )
-
 
 @pytest.mark.parametrize("nside", [1, 4, 32, 1024, 100])
 def test_interpolation_weights_phi_two_pi(nside):

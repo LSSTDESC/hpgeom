@@ -91,17 +91,17 @@ int hpgeom_check_semi(double semi_major, double semi_minor, char *err) {
     return 1;
 }
 
-/* Out-of-line slow paths, called for invalid input only. */
+/* Out-of-line slow paths, called only for invalid input or if phi needs to be wrapped. */
 int hpgeom_theta_phi_error(double theta, double phi, char *err) {
     err[0] = '\0';
 
-    // These comparisons are written such that NaN is out of range.
+    // This comparison is written such that NaN is out of range.
     if (!(theta >= 0.0 && theta <= HPG_PI)) {
         snprintf(err, ERR_SIZE, "colatitude (theta) = %g out of range [0, pi]", theta);
         return 0;
     }
-    if (!(phi >= 0.0 && phi <= HPG_TWO_PI)) {
-        snprintf(err, ERR_SIZE, "longitude (phi) = %g out of range [0, 2*pi]", phi);
+    if (!isfinite(phi)) {
+        snprintf(err, ERR_SIZE, "longitude (phi) = %g is not finite", phi);
         return 0;
     }
     return 1;

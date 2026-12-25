@@ -257,14 +257,6 @@ def test_query_circle_badinputs():
         # theta out of range
         hpgeom.query_circle(2048, np.pi + 0.1, 0.0, 0.1, lonlat=False)
 
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.query_circle(2048, 0.0, -0.1, 0.1, lonlat=False)
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.query_circle(2048, 0.0, 2*np.pi + 0.1, 0.1, lonlat=False)
-
     with pytest.raises(ValueError, match=r"Radius must be positive"):
         # Radius out of range
         hpgeom.query_circle(2048, 0.0, 0.0, 0.0)

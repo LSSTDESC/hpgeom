@@ -57,7 +57,11 @@ typedef struct {
     "    (if lonlat=False). Longitude/latitude will be in degrees if degrees=True\n" \
     "    and in radians if degrees=False. Theta/phi are always in radians.\n"
 
-#define AB_DOC_PAR "a, b : `float` or `np.ndarray` (N,)\n" AB_DOC_DESCR
+#define AB_DOC_DESCR_WRAP \
+    AB_DOC_DESCR          \
+    "    Longitudes outside of 0 to 360 degrees (or 0 to 2*pi radians) are wrapped.\n"
+
+#define AB_DOC_PAR "a, b : `float` or `np.ndarray` (N,)\n" AB_DOC_DESCR_WRAP
 #define NEST_DOC_PAR            \
     "nest : `bool`, optional\n" \
     "    Use nest ordering scheme?\n"
@@ -169,7 +173,7 @@ static bool angle_to_pixel_iteration(NpyIter *iter, int lonlat, int nest, int de
                     return false;
                 }
                 theta = *a;
-                phi = *b;
+                phi = hpgeom_wrap_phi(*b);
             }
 
             *outpix = ang2pix(&hpx, theta, phi);
@@ -814,7 +818,7 @@ PyDoc_STRVAR(query_circle_doc,
              "pixels are in the desired reference frame.\n"
              "\n"
              "Parameters\n"
-             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR
+             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR_WRAP
              "radius : `float`\n"
              "    The radius of the circle. Degrees if degrees=True otherwise radians.\n"
              "inclusive : `bool`, optional\n"
@@ -902,7 +906,7 @@ static PyObject *query_circle(PyObject *dummy, PyObject *args, PyObject *kwargs)
             goto fail;
         }
         theta = a;
-        phi = b;
+        phi = hpgeom_wrap_phi(b);
     }
 
     if (!hpgeom_check_radius(radius, err)) {
@@ -982,7 +986,7 @@ PyDoc_STRVAR(query_polygon_doc,
              "that the output pixels are in the desired reference frame.\n"
              "\n"
              "Parameters\n"
-             "----------\n" NSIDE_DOC_PAR "a, b : `np.ndarray` (N,)\n" AB_DOC_DESCR
+             "----------\n" NSIDE_DOC_PAR "a, b : `np.ndarray` (N,)\n" AB_DOC_DESCR_WRAP
              "inclusive : `bool`, optional\n"
              "    If False, return the exact set of pixels whose pixel centers lie\n"
              "    within the polygon. If True, return all pixels that overlap with\n"
@@ -1134,7 +1138,7 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
                 goto fail;
             }
             theta = a_data[i];
-            phi = b_data[i];
+            phi = hpgeom_wrap_phi(b_data[i]);
         }
         vertices->data[i].theta = theta;
         vertices->data[i].phi = phi;
@@ -1234,7 +1238,7 @@ PyDoc_STRVAR(query_ellipse_doc,
              "rotated such that the output pixels are in the desired reference frame.\n"
              "\n"
              "Parameters\n"
-             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR
+             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR_WRAP
              "semi_major, semi_minor : `float`\n"
              "    The semi-major and semi-minor axes of the ellipse. Degrees if degrees=True\n"
              "    and lonlat=True, otherwise radians. The semi-major axis must be >= the\n"
@@ -1333,7 +1337,7 @@ static PyObject *query_ellipse_meth(PyObject *dummy, PyObject *args, PyObject *k
             goto fail;
         }
         theta = a;
-        phi = b;
+        phi = hpgeom_wrap_phi(b);
     }
 
     if (!hpgeom_check_semi(semi_major, semi_minor, err)) {
@@ -1413,13 +1417,15 @@ PyDoc_STRVAR(
     "radians). The box will have boundaries in constant longitude/latitude, rather\n"
     "than great circle boundaries as with query_polygon. If a0 > a1 then the box will\n"
     "wrap around 360 degrees. If a1 - a0 >= 360.0 then the box will contain\n"
-    "points at all longitudes. If b0 == 90.0 or -90.0 then the box will be an arc\n"
-    "of a circle with the center at the north/south pole. If the ``query_frame`` and\n"
+    "points at all longitudes. A box with zero width or height does not contain or\n"
+    "overlap with any pixels, even if inclusive is True. If b0 == 90.0 or -90.0 then\n"
+    "the box will be an arc of a circle with the center at the north/south pole.\n"
+    "If the ``query_frame`` and\n"
     "``pixel_frame`` are not the same then the query parameters will be rotated such\n"
     "that the output pixels are in the desired reference frame.\n"
     "\n"
     "Parameters\n"
-    "----------\n" NSIDE_DOC_PAR "a0, a1, b0, b1 : `float`\n" AB_DOC_DESCR
+    "----------\n" NSIDE_DOC_PAR "a0, a1, b0, b1 : `float`\n" AB_DOC_DESCR_WRAP
     "inclusive : `bool`, optional\n"
     "    If False, return the exact set of pixels whose pixel centers lie\n"
     "    within the box. If True, return all pixels that overlap with\n"
@@ -1455,6 +1461,12 @@ PyDoc_STRVAR(
 // for rounding in the difference.
 static bool is_full_circle(double lon0, double lon1, double circle) {
     return (lon1 - lon0) >= circle * (1.0 - 1e-14);
+}
+
+// Do the longitudes wrap to the same value, for a range which is not the full circle?  This is
+// checked before wrapping, because rounding could then turn it into (almost) the full circle.
+static bool is_zero_width(double lon0, double lon1, double circle) {
+    return (lon1 <= lon0) && fabs(remainder(lon1 - lon0, circle)) <= circle * 1e-14;
 }
 
 static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwargs) {
@@ -1509,9 +1521,10 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
     }
 
     double theta0, theta1, phi0, phi1;
-    bool full_lon = false;
+    bool full_lon = false, zero_lon = false;
     if (lonlat) {
         full_lon = is_full_circle(a0, a1, degrees ? 360.0 : HPG_TWO_PI);
+        zero_lon = is_zero_width(a0, a1, degrees ? 360.0 : HPG_TWO_PI);
         if (b0 > b1) {
             PyErr_SetString(PyExc_ValueError, "b1/lat1 must be >= b0/lat0.");
             goto fail;
@@ -1527,6 +1540,7 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
         }
     } else {
         full_lon = is_full_circle(b0, b1, HPG_TWO_PI);
+        zero_lon = is_zero_width(b0, b1, HPG_TWO_PI);
         if (a0 > a1) {
             PyErr_SetString(PyExc_ValueError, "a1/colatitude1 must be <= a0/colatitude0.");
             goto fail;
@@ -1536,13 +1550,13 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             goto fail;
         }
         theta0 = a0;
-        phi0 = b0;
+        phi0 = hpgeom_wrap_phi(b0);
         if (!hpgeom_check_theta_phi(a1, b1, err)) {
             PyErr_SetString(PyExc_ValueError, err);
             goto fail;
         }
         theta1 = a1;
-        phi1 = b1;
+        phi1 = hpgeom_wrap_phi(b1);
     }
 
     if (!nest) {
@@ -1573,7 +1587,10 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
         }
     }
 
-    if (!(theta0 == theta1 || (phi0 == phi1 && !full_lon))) {
+    if (phi0 == phi1 && !full_lon) zero_lon = true;
+
+    // A box without any area does not contain or overlap with any pixels.
+    if (theta0 != theta1 && !zero_lon) {
         NPY_BEGIN_ALLOW_THREADS
 
         double p[3] = {0.0, 0.0, 1.0};
@@ -3833,7 +3850,7 @@ static bool get_interpolation_weights_iteration(NpyIter *iter, int lonlat, int n
                     return false;
                 }
                 theta = *a;
-                phi = *b;
+                phi = hpgeom_wrap_phi(*b);
             }
 
             // Get current index and compute interpolation weights

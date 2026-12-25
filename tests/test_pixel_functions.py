@@ -178,3 +178,66 @@ def test_nside_to_npixel_small_dtypes(dtype):
     np.testing.assert_array_equal(hpgeom.nside_to_npixel(np.array(nsides, dtype=dtype)), npixels)
     for nside, npixel in zip(nsides, npixels):
         assert hpgeom.nside_to_npixel(dtype(nside)) == npixel
+
+
+@pytest.mark.parametrize("container", [list, tuple, np.array])
+def test_array_like_inputs(container):
+    """Test that lists, tuples, and arrays all work, including those of length 1."""
+    for orders in ([3], [0, 5, 29]):
+        nsides = [2**order for order in orders]
+        npixels = [12*nside**2 for nside in nsides]
+
+        for func, values, expected in (
+            (hpgeom.order_to_nside, orders, nsides),
+            (hpgeom.nside_to_order, nsides, orders),
+            (hpgeom.nside_to_npixel, nsides, npixels),
+            (hpgeom.npixel_to_nside, npixels, nsides),
+        ):
+            result = func(container(values))
+            assert isinstance(result, np.ndarray)
+            assert result.dtype == np.int64
+            np.testing.assert_array_equal(result, expected)
+            assert func(values[0]) == expected[0]
+            assert np.ndim(func(values[0])) == 0
+
+        for func in (hpgeom.nside_to_pixel_area, hpgeom.nside_to_resolution):
+            result = func(container(nsides))
+            assert isinstance(result, np.ndarray)
+            np.testing.assert_array_equal(result, [func(nside) for nside in nsides])
+
+
+def test_angle_conversion_lists():
+    """Test that angle conversions work with lists."""
+    lon, lat = [0.0, 45.0, -10.0], [-90.0, 0.0, 30.0]
+    for degrees in [True, False]:
+        if not degrees:
+            lon, lat = np.deg2rad(lon).tolist(), np.deg2rad(lat).tolist()
+        theta, phi = hpgeom.lonlat_to_thetaphi(lon, lat, degrees=degrees)
+        theta2, phi2 = hpgeom.lonlat_to_thetaphi(np.array(lon), np.array(lat), degrees=degrees)
+        np.testing.assert_array_equal(theta, theta2)
+        np.testing.assert_array_equal(phi, phi2)
+
+        lon1, lat1 = hpgeom.thetaphi_to_lonlat(theta.tolist(), phi.tolist(), degrees=degrees)
+        lon2, lat2 = hpgeom.thetaphi_to_lonlat(theta, phi, degrees=degrees)
+        np.testing.assert_array_equal(lon1, lon2)
+        np.testing.assert_array_equal(lat1, lat2)
+
+
+def test_non_integer_inputs():
+    """Test that values which are not integers raise."""
+    for bad in (1.5, [1, 1.5], np.array([1.5])):
+        for func in (
+            hpgeom.nside_to_npixel,
+            hpgeom.nside_to_pixel_area,
+            hpgeom.nside_to_resolution,
+        ):
+            with pytest.raises(ValueError, match="must be an integer"):
+                func(bad)
+        with pytest.raises(ValueError, match="must be integer"):
+            hpgeom.order_to_nside(bad)
+
+    for func in (hpgeom.nside_to_npixel, hpgeom.npixel_to_nside, hpgeom.order_to_nside):
+        with pytest.raises(ValueError):
+            func(np.nan)
+
+    assert hpgeom.nside_to_npixel(2.0) == 48

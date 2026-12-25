@@ -245,26 +245,6 @@ def test_angle_to_pixel_bad_coords(n_threads):
             n_threads=n_threads,
         )
 
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.angle_to_pixel(
-            2048,
-            np.full(20_000, 0.0),
-            np.full(20_000, -0.1),
-            lonlat=False,
-            n_threads=n_threads,
-        )
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.angle_to_pixel(
-            2048,
-            np.full(20_000, 0.0),
-            np.full(20_000, 2*np.pi + 0.1),
-            lonlat=False,
-            n_threads=n_threads,
-        )
-
 
 @pytest.mark.parametrize("nside", [2**10, 2**20, 2**25, 2**29])
 @pytest.mark.parametrize("nest", [True, False])
@@ -293,7 +273,7 @@ def test_angle_to_pixel_not_finite(bad):
 
     with pytest.raises(ValueError, match=r"colatitude \(theta\) = .* out of range"):
         hpgeom.angle_to_pixel(1024, bad, 0.0, lonlat=False)
-    with pytest.raises(ValueError, match=r"longitude \(phi\) = .* out of range"):
+    with pytest.raises(ValueError, match=r"longitude \(phi\) = .* is not finite"):
         hpgeom.angle_to_pixel(1024, 0.0, bad, lonlat=False)
 
 

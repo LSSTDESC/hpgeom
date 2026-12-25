@@ -74,6 +74,9 @@ def lonlat_to_thetaphi(lon, lat, degrees=True):
     theta, phi : `float` or `np.ndarray` (N,)
         Co-latitude (theta) and longitude (phi) in radians.
     """
+    lon = np.asarray(lon)
+    lat = np.asarray(lat)
+
     if degrees:
         lon_ = np.deg2rad(lon % 360.)
         lat_ = np.deg2rad(lat)
@@ -105,8 +108,8 @@ def thetaphi_to_lonlat(theta, phi, degrees=True):
     lon, lat : `float` or `np.ndarray` (N,)
         Longitude/latitude.
     """
-    lon = phi
-    lat = -(theta - np.pi/2.)
+    lon = phi if np.isscalar(phi) else np.asarray(phi)
+    lat = -(np.asarray(theta) - np.pi/2.)
     if (degrees):
         lon = np.rad2deg(lon)
         lat = np.rad2deg(lat)
@@ -239,12 +242,38 @@ def query_polygon_vec(
     )
 
 
+def _to_int64(value, message):
+    """Convert to 64-bit integers, which also avoids overflows of smaller types.
+
+    Parameters
+    ----------
+    value : `int` or `np.ndarray` (N,) or `list` [`int`]
+        Value(s) to convert; these must be within the range of 64-bit integers.
+    message : `str`
+        Message to raise if any values are not integers.
+
+    Returns
+    -------
+    value : `np.ndarray`
+        Array with the dimensions of the input, with 0 dimensions for a scalar.
+
+    Raises
+    ------
+    ValueError if any values are not integers.
+    """
+    value = np.asarray(value)
+    value_int = value.astype(np.int64)
+    if np.any(value_int != value):
+        raise ValueError(message)
+    return value_int
+
+
 def nside_to_npixel(nside):
     """Return the number of pixels given an nside.
 
     Parameters
     ----------
-    nside : `int` or `np.ndarray` (N,)
+    nside : `int` or `np.ndarray` (N,) or `list` [`int`]
         HEALPix nside.
 
     Returns
@@ -252,13 +281,13 @@ def nside_to_npixel(nside):
     npixel : `int` or `np.ndarray` (N,)
         Number of pixels associated with that nside.
     """
-    _nside = np.atleast_1d(nside)
-    if np.any((_nside < 0) | (_nside > max_nside)):
+    _nside = np.asarray(nside)
+    if not np.all((_nside >= 0) & (_nside <= max_nside)):
         raise ValueError("Illegal nside value (must be 0 <= nside <= 2**29)")
-    if isinstance(nside, (np.ndarray, np.integer)) and np.issubdtype(nside.dtype, np.integer):
-        # Avoid overflows with smaller integer types.
-        nside = nside.astype(np.int64)
-    return 12*nside*nside
+    _nside = _to_int64(_nside, "Illegal nside value (must be an integer)")
+
+    npixel = 12*_nside*_nside
+    return int(npixel) if isinstance(nside, int) else npixel
 
 
 def npixel_to_nside(npixel):
@@ -266,7 +295,7 @@ def npixel_to_nside(npixel):
 
     Parameters
     ----------
-    npixel : `int` or `np.ndarray` (N,)
+    npixel : `int` or `np.ndarray` (N,) or `list` [`int`]
         Number of pixels.
 
     Returns
@@ -274,19 +303,16 @@ def npixel_to_nside(npixel):
     nside : `int` or `np.ndarray` (N,)
         HEALPix nside associated with that number of pixels.
     """
-    if (np.any(npixel <= 0)):
+    _npixel = np.asarray(npixel)
+    if not np.all(_npixel > 0):
         raise ValueError("Illegal npixel (must be positive)")
-    _npixel = np.atleast_1d(npixel)
     nside = np.round(np.sqrt(_npixel/12.0)).astype(np.int64)
 
     # This is checked with integers because large values are not exact as floats.
     if np.any(12*nside*nside != _npixel):
         raise ValueError("Illegal npixel (it must be 12*nside*nside)")
 
-    if len(nside) == 1:
-        return int(nside[0])
-    else:
-        return nside
+    return int(nside) if np.ndim(nside) == 0 else nside
 
 
 def nside_to_pixel_area(nside, degrees=True):
@@ -294,14 +320,14 @@ def nside_to_pixel_area(nside, degrees=True):
 
     Parameters
     ----------
-    nside : `int`
+    nside : `int` or `np.ndarray` (N,) or `list` [`int`]
         HEALPix nside parameter.
     degrees : `bool`, optional
         Return area in square degrees? Otherwise square radians.
 
     Returns
     -------
-    pixel_area : `float`
+    pixel_area : `float` or `np.ndarray` (N,)
         Pixel area in square degrees or square radians.
     """
     pixel_area = 4*np.pi/nside_to_npixel(nside)
@@ -323,7 +349,7 @@ def nside_to_resolution(nside, units='degrees'):
 
     Parameters
     ----------
-    nside : `int`
+    nside : `int` or `np.ndarray` (N,) or `list` [`int`]
         HEALPix nside parameter.
     units : `str`, optional
         Units to return.  Valid options are ``radians``, ``degrees``, ``arcminutes``,
@@ -331,7 +357,7 @@ def nside_to_resolution(nside, units='degrees'):
 
     Returns
     -------
-    resolution : `float`
+    resolution : `float` or `np.ndarray` (N,)
         Approximate pixel size in specified units.
     """
     resolution = np.sqrt(nside_to_pixel_area(nside, degrees=False))
@@ -355,7 +381,7 @@ def nside_to_order(nside):
 
     Parameters
     ----------
-    nside : `int` or `np.ndarray` (N,)
+    nside : `int` or `np.ndarray` (N,) or `list` [`int`]
         HEALPix nside parameter.
 
     Returns
@@ -382,7 +408,7 @@ def order_to_nside(order):
 
     Parameters
     ----------
-    order : `int` or `np.ndarray` (N,)
+    order : `int` or `np.ndarray` (N,) or `list` [`int`]
         Resolution order.  Will raise ValueError if order is not valid
         (must be 0 to 29 inclusive).
 
@@ -391,17 +417,17 @@ def order_to_nside(order):
     nside : `int` or `np.ndarray` (N,)
         HEALPix nside corresponding to given order, such that nside = 2**order.
     """
-    if np.any((order != np.int64(order)) | (order < 0) | (order > 29)):
-        raise ValueError("Order must be integer, 0<=order<=29.")
+    message = "Order must be integer, 0<=order<=29."
+    _order = np.asarray(order)
+    if not np.all((_order >= 0) & (_order <= 29)):
+        raise ValueError(message)
 
-    if isinstance(order, (np.ndarray, np.integer)) and np.issubdtype(order.dtype, np.integer):
-        # Avoid overflows with smaller integer types.
-        order = order.astype(np.int64)
-    return 2**order
+    nside = 2**_to_int64(_order, message)
+    return int(nside) if isinstance(order, int) else nside
 
 
 def _check_theta_phi(theta, phi):
-    """Check that theta/phi are valid.
+    """Check that theta/phi are valid; phi may be outside of 0 to 2*pi.
 
     Parameters
     ----------
@@ -415,11 +441,10 @@ def _check_theta_phi(theta, phi):
     ValueError if theta or phi is invalid.
     """
     _theta = np.atleast_1d(theta)
-    _phi = np.atleast_1d(phi)
     if np.any((_theta < 0.0) | (_theta > np.pi)):
         raise ValueError("Co-latitude (theta) out of range.")
-    if np.any((_phi < 0.0) | (_phi > 2*np.pi)):
-        raise ValueError("Longitude (phi) out of range.")
+    if np.any(np.isinf(phi)):
+        raise ValueError("Longitude (phi) is not finite.")
 
 
 def angle_to_vector(a, b, lonlat=True, degrees=True):

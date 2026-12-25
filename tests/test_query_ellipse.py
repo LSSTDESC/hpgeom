@@ -374,14 +374,6 @@ def test_query_ellipse_badinputs():
         # theta out of range
         hpgeom.query_ellipse(2048, np.pi + 0.1, 0.0, 0.1, 0.05, 0.0, lonlat=False)
 
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.query_ellipse(2048, 0.0, -0.1, 0.1, 0.05, 0.0, lonlat=False)
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.query_ellipse(2048, 0.0, 2*np.pi + 0.1, 0.1, 0.05, 0.0, lonlat=False)
-
     with pytest.raises(ValueError, match=r"Semi-major axis must be positive"):
         # Semi-major out of range
         hpgeom.query_ellipse(2048, 0.0, 0.0, 0.0, 0.1, 0.0)

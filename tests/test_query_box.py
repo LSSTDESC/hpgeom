@@ -362,6 +362,27 @@ def test_query_box_empty():
     assert pixels.size == 0
 
 
+@pytest.mark.parametrize("inclusive", [False, True])
+@pytest.mark.parametrize("nest", [False, True])
+def test_query_box_zero_size(inclusive, nest):
+    """Test that a box with zero width or height is always empty."""
+    kwargs = {"inclusive": inclusive, "nest": nest}
+
+    for lon in np.arange(-360.0, 720.0, 7.3).tolist() + [0.0, 0.5, 2.5, 4.0, 9.5, 360.0]:
+        assert hpgeom.query_box(64, lon, lon, -10.0, 10.0, **kwargs).size == 0
+        assert hpgeom.query_box(64, lon, lon - 360.0, -10.0, 10.0, **kwargs).size == 0
+        assert hpgeom.query_box(64, lon, lon + 10.0, 5.0, 5.0, **kwargs).size == 0
+
+        phi = np.deg2rad(lon)
+        for phi1 in (phi, phi - 2*np.pi):
+            box = hpgeom.query_box(64, phi, phi1, -0.1, 0.1, degrees=False, **kwargs)
+            assert box.size == 0
+            box = hpgeom.query_box(64, 1.0, 2.0, phi, phi1, lonlat=False, **kwargs)
+            assert box.size == 0
+
+    assert hpgeom.query_box(64, 1.0, 2.0, 2*np.pi, 0.0, lonlat=False, **kwargs).size == 0
+
+
 def test_query_box_radians():
     """Test query_box, use lonlat and radians."""
     nside = 1024
@@ -600,12 +621,6 @@ def test_query_box_badinputs():
 
     with pytest.raises(ValueError, match=r"colatitude \(theta\) .* out of range"):
         hpgeom.query_box(2048, 0.0, np.pi + 1, 0.0, 0.2, lonlat=False)
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        hpgeom.query_box(2048, 0.0, 0.1, -0.1, 0.2, lonlat=False)
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        hpgeom.query_box(2048, 0.0, 0.1, 0.1, 3*np.pi, lonlat=False)
 
     with pytest.raises(ValueError, match=r"b1/lat1 must be >= b0/lat0"):
         hpgeom.query_box(2048, 0.0, 0.1, 1.0, 0.0)
