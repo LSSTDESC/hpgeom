@@ -770,6 +770,10 @@ static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_
         if (return_arr == NULL) goto fail;
         int64_t *pix_data = (int64_t *)PyArray_DATA((PyArrayObject *)return_arr);
 
+        bool sorted = true;
+
+        NPY_BEGIN_ALLOW_THREADS
+
         i64rangeset_fill_buffer(pixset, npix, pix_data);
 
         if (convert) {
@@ -777,10 +781,14 @@ static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_
             for (size_t i = 0; i < npix; i++) pix_data[i] = nest2ring(hpx, pix_data[i]);
 
             // And sort the pixels, as is expected.
-            if (!sort_pixels(pix_data, npix)) {
-                PyErr_NoMemory();
-                goto fail;
-            }
+            sorted = sort_pixels(pix_data, npix);
+        }
+
+        NPY_END_ALLOW_THREADS
+
+        if (!sorted) {
+            PyErr_NoMemory();
+            goto fail;
         }
     }
 
@@ -1586,8 +1594,8 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             hpg_rotate_vec(R, m, m);
         }
 
-        query_box_vec(&hpx, p, theta0, theta1, n0, n1, m, lune_union, full_lon, fact, pixset,
-                      &status, err);
+        query_box_vec(&hpx, p, theta0, theta1, n0, n1, m, lune_union, full_lon,
+                      0.5 * fmodulo(phi1 - phi0, HPG_TWO_PI), fact, pixset, &status, err);
 
         NPY_END_ALLOW_THREADS
     }

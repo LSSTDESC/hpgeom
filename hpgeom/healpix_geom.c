@@ -753,6 +753,51 @@ static bool check_pixel_ring(healpix_info *hpx1, healpix_info *hpx2, int64_t pix
     return true;
 }
 
+/*
+ * Fill the (empty) stack with the pixels from which to start a search with nest ordering, and
+ * return their order.  The shape, including any safety distance, must be within radius of cen.
+ *
+ * A pixel and its neighbors cover everything within ~0.69 / nside of any point in the pixel.
+ * So the search for a small shape can start from these rather than from the 12 base pixels.
+ */
+static int push_start_pixels(healpix_info *hpx, const vec3 *cen, double radius, i64stack *stk,
+                             int *status, char *err) {
+    int64_t pixels[12];
+    int npixels = 0;
+    int order = hpx->order;
+    while (order > 1 && !((radius + 1e-14) * ((int64_t)1 << order) < 0.5)) order--;
+
+    if (order > 1) {
+        healpix_info start = healpix_info_from_order(order, NEST);
+        int64_t neigh[8];
+        i64stack result = {0};
+        result.size = result.allocated_size = 8;
+        result.data = neigh;
+        vec3 v = *cen;
+        pixels[npixels++] = vec2pix(&start, &v);
+        neighbors(&start, pixels[0], &result, status, err);
+        if (!*status) return 0;
+        for (int i = 0; i < 8; i++) {
+            // Insert in order, skipping missing neighbors.
+            if (neigh[i] < 0) continue;
+            int j = npixels++;
+            for (; j > 0 && pixels[j - 1] > neigh[i]; j--) pixels[j] = pixels[j - 1];
+            pixels[j] = neigh[i];
+        }
+    } else {
+        order = 0;
+        for (int i = 0; i < 12; i++) pixels[npixels++] = i;
+    }
+    // The pixels are taken from the end of the stack.
+    for (int i = npixels - 1; i >= 0; i--) {
+        i64stack_push(stk, pixels[i], status, err);
+        if (!*status) return 0;
+        i64stack_push(stk, order, status, err);
+        if (!*status) return 0;
+    }
+    return order;
+}
+
 void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radius, int fact,
                 i64rangeset *pixset, int *status, char *err) {
     bool inclusive = (fact != 0);
@@ -915,7 +960,20 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         double ptg_sth = sin(ptg_theta);
         double chord2 = chord2_from_angle(radius);
         double chord2pdr[MAX_ORDER + 1], chord2mdr[MAX_ORDER + 1];
-        for (int o = 0; o <= omax; o++) {
+        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+        if (!*status) goto cleanup_nest;
+        pointing ptg = {ptg_theta, ptg_phi};
+        vec3 cen;
+        vec3_from_pointing(&ptg, &cen);
+        double extent = radius;
+        if (inclusive) {
+            healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+            extent += max_pixrad(&hpxmax);
+        }
+        int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
+        if (!*status) goto cleanup_nest;
+
+        for (int o = ostart; o <= omax; o++) {
             base[o] = healpix_info_from_order(o, NEST);
             double dr = max_pixrad(&base[o]);  // safety distance
             chord2pdr[o] = chord2_from_angle(radius + dr);
@@ -923,15 +981,6 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
             // Below -1 so that a pixel center at the antipode is never rejected.
             crpdr[o] = ((radius + dr) >= HPG_PI) ? -2.0 : cos(radius + dr);
             crmdr[o] = ((radius - dr) < 0.) ? 1.0 : cos(radius - dr);
-        }
-
-        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-        if (!*status) goto cleanup_nest;
-        for (int i = 0; i < 12; i++) {
-            i64stack_push(stk, (int64_t)(11 - i), status, err);
-            if (!*status) goto cleanup_nest;
-            i64stack_push(stk, 0, status, err);
-            if (!*status) goto cleanup_nest;
         }
 
         int stacktop = 0;  // a place to save a stack position
@@ -1198,7 +1247,8 @@ static void find_enclosing_circle(vec3arr *point, vec3 *center, double *cosrad) 
  * ring ordering.
  */
 void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta_lo,
-                     double theta_hi, int fact, i64rangeset *pixset, int *status, char *err) {
+                     double theta_hi, const vec3 *bound_cen, double bound_radius, int fact,
+                     i64rangeset *pixset, int *status, char *err) {
     *status = 1;
     bool inclusive = (fact != 0);
     size_t nv = norm->size;
@@ -1374,13 +1424,23 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             *status = 0;
             goto cleanup_nest;
         }
-        for (size_t i = 0; i < nv; i++) active[i] = (int)i;
-        nactive[0] = (int)nv;
+        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+        if (!*status) goto cleanup_nest;
+        double extent = bound_radius;
+        if (inclusive) {
+            healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+            extent += max_pixrad(&hpxmax);
+        }
+        int ostart = push_start_pixels(hpx, bound_cen, extent, stk, status, err);
+        if (!*status) goto cleanup_nest;
+
+        for (size_t i = 0; i < nv; i++) active[ostart * nv + i] = (int)i;
+        nactive[ostart] = (int)nv;
 
         // TODO: ignore all disks with radius>=pi
 
         struct healpix_info base[MAX_ORDER + 1];
-        for (int o = 0; o <= omax; o++) {  // prepare data at the required orders
+        for (int o = ostart; o <= omax; o++) {  // prepare data at the required orders
             base[o] = healpix_info_from_order(o, NEST);
             crlimit0[o] = dblarr_new(nv, status, err);
             if (!*status) goto cleanup_nest;
@@ -1395,18 +1455,9 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
                 crlimit0[o]->data[i] = (rad[i] + dr >= HPG_PI) ? -2.0 : cos(rad[i] + dr);
                 // Allow for the rounding of the cosine, so that no pixels are missed.
                 if (rad[i] + dr < SMALL_RADIUS) crlimit0[o]->data[i] -= 1e-15;
-                crlimit1[o]->data[i] = (o == 0) ? cos(rad[i]) : crlimit1[0]->data[i];
+                crlimit1[o]->data[i] = (o == ostart) ? cos(rad[i]) : crlimit1[ostart]->data[i];
                 crlimit2[o]->data[i] = (rad[i] - dr < 0.) ? 1.0 : cos(rad[i] - dr);
             }
-        }
-
-        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-        if (!*status) goto cleanup_nest;
-        for (int i = 0; i < 12; i++) {
-            i64stack_push(stk, (int64_t)(11 - i), status, err);
-            if (!*status) goto cleanup_nest;
-            i64stack_push(stk, 0, status, err);
-            if (!*status) goto cleanup_nest;
         }
 
         int stacktop = 0;  // a place to save a stack position
@@ -1765,6 +1816,19 @@ static void poly_check_pixel(int o, int order_, int omax, int zone, i64rangeset 
     }
 }
 
+/* A circle that includes all of the vertices, and so also the polygon if it is small. */
+static void bounding_cap(const vec3 *vv, size_t nv, vec3 *cen, double *radius) {
+    *cen = vv[0];
+    for (size_t i = 1; i < nv; i++) vec3_add(cen, &vv[i], cen);
+    vec3_normalize(cen);
+    *radius = 0.0;
+    for (size_t i = 0; i < nv; i++) {
+        double d = vec3_angle(cen, &vv[i]);
+        if (d > *radius) *radius = d;
+    }
+    if (!(*radius < 1.0)) *radius = HPG_PI;
+}
+
 void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fact,
                                     i64rangeset *pixset, int *status, char *err) {
     *status = 1;
@@ -1775,6 +1839,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     size_t *elist = NULL;
     poly_zrange *zranges = NULL;
     poly_nodestack stk = {0, 0, NULL};
+    i64stack *start = NULL;
 
     if (hpx->scheme == RING) {
         snprintf(err, ERR_SIZE, "Non-convex polygons are only supported with nest ordering.");
@@ -1929,16 +1994,18 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     for (size_t k = 0; k < ne; k++) elist[k] = k;
     size_t esize = ne;
 
-    bool base_inside[12];
-    for (int i = 0; i < 12; i++) {
-        vec3 c = pix2vec(&base[0], i);
-        base_inside[i] = !poly_path_parity_all(&ref, &c, edges, ne);  // ref is inside
-    }
-
-    for (int i = 0; i < 12; i++) {
+    start = i64stack_new(24, status, err);
+    if (!*status) goto cleanup;
+    vec3 bound_cen;
+    double bound_radius;
+    bounding_cap(vv, nv, &bound_cen, &bound_radius);
+    if (inclusive) bound_radius += 2.0 * max_pixrad(&base[omax]);
+    int ostart = push_start_pixels(hpx, &bound_cen, bound_radius, start, status, err);
+    if (!*status) goto cleanup;
+    for (size_t i = 0; i < start->size; i += 2) {
         poly_node node = {0};
-        node.pix = 11 - i;
-        node.order = 0;
+        node.pix = start->data[i];
+        node.order = ostart;
         node.root = true;
         node.par_off = 0;
         node.par_cnt = ne;
@@ -1956,7 +2023,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         vec3 v = pix2vec(&base[o], node.pix);
         bool inside;
         if (node.root) {
-            inside = base_inside[node.pix];
+            inside = !poly_path_parity_all(&ref, &v, edges, ne);  // ref is inside
         } else {
             bool flip = poly_path_parity(&node.parent_center, &v, edges, &elist[node.par_off],
                                          node.par_cnt);
@@ -1997,6 +2064,7 @@ cleanup:
     if (zranges != NULL) free(zranges);
     if (elist != NULL) free(elist);
     if (stk.data != NULL) free(stk.data);
+    if (start != NULL) i64stack_delete(start);
 }
 
 /* Maximum distance (chord length) from the first vertex to the others. */
@@ -2147,7 +2215,19 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
     if (north) theta_lo = 0.0;
     if (south) theta_hi = HPG_PI;
 
-    query_multidisc(hpx, normal, rad, theta_lo, theta_hi, fact, pixset, status, err);
+    // The polygon is within a circle that includes all of the vertices; for inclusive queries
+    // the enclosing circle is one of the limits.
+    vec3 bound_cen;
+    double bound_radius;
+    if (inclusive) {
+        bound_cen = normal->data[nv];
+        bound_radius = rad[nv];
+    } else {
+        bounding_cap(vv->data, nv, &bound_cen, &bound_radius);
+    }
+
+    query_multidisc(hpx, normal, rad, theta_lo, theta_hi, &bound_cen, bound_radius, fact,
+                    pixset, status, err);
 
 cleanup:
     if (vv != NULL) vec3arr_delete(vv);
@@ -2250,20 +2330,24 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
     double dr[MAX_ORDER + 1];
     double dmdr[MAX_ORDER + 1];
     double dpdr[MAX_ORDER + 1];
-    for (int o = 0; o <= omax; o++) {
+    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+    if (!*status) goto cleanup;
+    pointing ptg = {ptg_theta, ptg_phi};
+    vec3 cen;
+    vec3_from_pointing(&ptg, &cen);
+    double extent = semi_major;
+    if (inclusive) {
+        healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+        extent += max_pixrad(&hpxmax);
+    }
+    int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
+    if (!*status) goto cleanup;
+
+    for (int o = ostart; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         dr[o] = max_pixrad(&base[o]);  // safety distance
         dmdr[o] = 2 * semi_major - 2 * dr[o];
         dpdr[o] = 2 * semi_major + 2 * dr[o];
-    }
-
-    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-    if (!*status) goto cleanup;
-    for (int i = 0; i < 12; i++) {
-        i64stack_push(stk, (int64_t)(11 - i), status, err);
-        if (!*status) goto cleanup;
-        i64stack_push(stk, 0, status, err);
-        if (!*status) goto cleanup;
     }
 
     int stacktop = 0;  // a place to save a stack position
@@ -2300,8 +2384,8 @@ cleanup:
 
 void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, double ptg_theta1,
                    const double n0[3], const double n1[3], const double m[3], bool lune_union,
-                   bool full_lon, int fact, struct i64rangeset *pixset, int *status,
-                   char *err) {
+                   bool full_lon, double half_width, int fact, struct i64rangeset *pixset,
+                   int *status, char *err) {
     if (hpx->scheme == RING) {
         snprintf(err, ERR_SIZE, "query_box only supports nest ordering.");
         *status = 0;
@@ -2342,7 +2426,23 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     const double margin = 1e-14;
     double cos_out0[MAX_ORDER + 1], cos_out1[MAX_ORDER + 1];
     double cos_in0[MAX_ORDER + 1], cos_in1[MAX_ORDER + 1];
-    for (int o = 0; o <= omax; o++) {
+    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+    if (!*status) goto cleanup;
+    // The center of the box, and an upper limit on the distance to anywhere in it, by moving
+    // along the central parallel and then along a meridian.
+    double thetam = 0.5 * (ptg_theta0 + ptg_theta1);
+    double sm = sin(thetam), cm = cos(thetam);
+    vec3 cen = {sm * m[0] + cm * p[0], sm * m[1] + cm * p[1], sm * m[2] + cm * p[2]};
+    double extent =
+        (full_lon || lune_union) ? HPG_PI : 0.5 * (ptg_theta1 - ptg_theta0) + sm * half_width;
+    if (inclusive) {
+        healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+        extent += 4.0 * max_pixrad(&hpxmax);
+    }
+    int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
+    if (!*status) goto cleanup;
+
+    for (int o = ostart; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         dr[o] = max_pixrad(&base[o]);  // safety distance
         sdr[o] = sin(dr[o]);           // dr[o] < pi/2 always
@@ -2354,15 +2454,6 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
         hi = ptg_theta1 - dr[o];
         cos_in0[o] = (lo < hi) ? cos(lo) - margin : -2.0;
         cos_in1[o] = (lo < hi) ? cos(hi) + margin : 2.0;
-    }
-
-    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-    if (!*status) goto cleanup;
-    for (int i = 0; i < 12; i++) {
-        i64stack_push(stk, (int64_t)(11 - i), status, err);
-        if (!*status) goto cleanup;
-        i64stack_push(stk, 0, status, err);
-        if (!*status) goto cleanup;
     }
 
     int stacktop = 0;  // a place to save a stack position

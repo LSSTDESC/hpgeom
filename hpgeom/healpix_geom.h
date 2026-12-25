@@ -110,8 +110,8 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
                    int *status, char *err);
 void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, double ptg_theta1,
                    const double n0[3], const double n1[3], const double m[3], bool lune_union,
-                   bool full_lon, int fact, struct i64rangeset *pixset, int *status,
-                   char *err);
+                   bool full_lon, double half_width, int fact, struct i64rangeset *pixset,
+                   int *status, char *err);
 
 void xyf2loc(double x, double y, int face, double *z, double *phi, double *sth,
              bool *have_sth);
@@ -119,7 +119,8 @@ void locToVec3(double z, double phi, double sth, bool have_sth, vec3 *vec);
 void boundaries(healpix_info *hpx, int64_t pix, size_t step, pointingarr *out, int *status);
 void neighbors(healpix_info *hpx, int64_t pix, i64stack *result, int *status, char *err);
 void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta_lo,
-                     double theta_hi, int fact, i64rangeset *pixset, int *status, char *err);
+                     double theta_hi, const vec3 *bound_cen, double bound_radius, int fact,
+                     i64rangeset *pixset, int *status, char *err);
 bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex);
 void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset *pixset,
                    int *status, char *err);
