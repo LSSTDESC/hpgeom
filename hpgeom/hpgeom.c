@@ -29,6 +29,7 @@
 #include "healpix_geom.h"
 #include "hpgeom_stack.h"
 #include "hpgeom_utils.h"
+#include "hpgeom_vectorized.h"
 #include "frames.h"
 
 typedef struct {
@@ -146,6 +147,30 @@ static bool angle_to_pixel_iteration(NpyIter *iter, int lonlat, int nest, int de
 
     do {
         npy_intp count = *countptr;
+
+#if HPG_VECTORIZED
+        // Use the vectorized kernels if possible; anything else, including reporting errors,
+        // falls through to the scalar loop.
+        int64_t vns = *(int64_t *)dataptrarray[0];
+        if (strides[0] == 0 && strides[1] == 8 && strides[2] == 8 && strides[3] == 8 &&
+            lonlat && degrees && !(vns & (vns - 1)) && hpgeom_check_nside(vns, scheme, err)) {
+            healpix_info vhpx = healpix_info_from_nside(vns, scheme);
+            npy_intp k = 0;
+            for (; k < count; k += VEC_BLOCK) {
+                int m = (count - k < VEC_BLOCK) ? (int)(count - k) : VEC_BLOCK;
+                double *vlon = (double *)dataptrarray[1] + k;
+                double *vlat = (double *)dataptrarray[2] + k;
+                int64_t *vpix = (int64_t *)dataptrarray[3] + k;
+                if (!vec_check_lonlat(vlon, vlat, m)) break;
+                if (nest) {
+                    vec_lonlat_to_nest(vns, vhpx.order, vlon, vlat, vpix, m);
+                } else {
+                    vec_lonlat_to_ring(vns, vlon, vlat, vpix, m);
+                }
+            }
+            if (k >= count) continue;
+        }
+#endif
 
         for (npy_intp j = 0; j < count; j++) {
             int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
@@ -454,6 +479,27 @@ static bool pixel_to_angle_iteration(NpyIter *iter, int lonlat, int nest, int de
 
     do {
         npy_intp count = *countptr;
+
+#if HPG_VECTORIZED
+        // Use the vectorized kernels if possible; anything else, including reporting errors,
+        // falls through to the scalar loop.
+        int64_t vns = *(int64_t *)dataptrarray[0];
+        if (strides[0] == 0 && strides[1] == 8 && strides[2] == 8 && strides[3] == 8 &&
+            lonlat && degrees && nest && !(vns & (vns - 1)) &&
+            hpgeom_check_nside(vns, scheme, err)) {
+            healpix_info vhpx = healpix_info_from_nside(vns, scheme);
+            npy_intp k = 0;
+            for (; k < count; k += VEC_BLOCK) {
+                int m = (count - k < VEC_BLOCK) ? (int)(count - k) : VEC_BLOCK;
+                int64_t *vpix = (int64_t *)dataptrarray[1] + k;
+                double *vlon = (double *)dataptrarray[2] + k;
+                double *vlat = (double *)dataptrarray[3] + k;
+                if (!vec_check_pixels(vpix, vhpx.npix, m)) break;
+                vec_nest_to_lonlat(vns, vhpx.order, vpix, vlon, vlat, m);
+            }
+            if (k >= count) continue;
+        }
+#endif
 
         for (npy_intp j = 0; j < count; j++) {
             int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
@@ -2613,6 +2659,28 @@ static bool vector_to_pixel_iteration(NpyIter *iter, int nest, npy_intp start_id
     do {
         npy_intp count = *countptr;
 
+#if HPG_VECTORIZED
+        // Use the vectorized kernels if possible; anything else, including reporting errors,
+        // falls through to the scalar loop.
+        int64_t vns = *(int64_t *)dataptrarray[0];
+        if (strides[0] == 0 && strides[1] == 8 && strides[2] == 8 && strides[3] == 8 &&
+            strides[4] == 8 && nest && !(vns & (vns - 1)) &&
+            hpgeom_check_nside(vns, scheme, err)) {
+            healpix_info vhpx = healpix_info_from_nside(vns, scheme);
+            npy_intp k = 0;
+            for (; k < count; k += VEC_BLOCK) {
+                int m = (count - k < VEC_BLOCK) ? (int)(count - k) : VEC_BLOCK;
+                double *vx = (double *)dataptrarray[1] + k;
+                double *vy = (double *)dataptrarray[2] + k;
+                double *vz = (double *)dataptrarray[3] + k;
+                int64_t *vpix = (int64_t *)dataptrarray[4] + k;
+                if (!vec_check_vectors(vx, vy, vz, m)) break;
+                vec_vector_to_nest(vns, vhpx.order, vx, vy, vz, vpix, m);
+            }
+            if (k >= count) continue;
+        }
+#endif
+
         for (npy_intp j = 0; j < count; j++) {
             int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
             double *x = (double *)(dataptrarray[1] + j * strides[1]);
@@ -2924,6 +2992,28 @@ static bool pixel_to_vector_iteration(NpyIter *iter, int nest, npy_intp start_id
 
     do {
         npy_intp count = *countptr;
+
+#if HPG_VECTORIZED
+        // Use the vectorized kernels if possible; anything else, including reporting errors,
+        // falls through to the scalar loop.
+        int64_t vns = *(int64_t *)dataptrarray[0];
+        if (strides[0] == 0 && strides[1] == 8 && strides[2] == 8 && strides[3] == 8 &&
+            strides[4] == 8 && nest && !(vns & (vns - 1)) &&
+            hpgeom_check_nside(vns, scheme, err)) {
+            healpix_info vhpx = healpix_info_from_nside(vns, scheme);
+            npy_intp k = 0;
+            for (; k < count; k += VEC_BLOCK) {
+                int m = (count - k < VEC_BLOCK) ? (int)(count - k) : VEC_BLOCK;
+                int64_t *vpix = (int64_t *)dataptrarray[1] + k;
+                double *vx = (double *)dataptrarray[2] + k;
+                double *vy = (double *)dataptrarray[3] + k;
+                double *vz = (double *)dataptrarray[4] + k;
+                if (!vec_check_pixels(vpix, vhpx.npix, m)) break;
+                vec_nest_to_vector(vns, vhpx.order, vpix, vx, vy, vz, m);
+            }
+            if (k >= count) continue;
+        }
+#endif
 
         for (npy_intp j = 0; j < count; j++) {
             int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
