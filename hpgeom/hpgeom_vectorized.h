@@ -27,9 +27,13 @@
  * contiguous, there is a single power-of-two nside, and angles are in degrees (lonlat).
  *
  * The kernels need fused multiply-add. This is always available on 64-bit arm; on x86-64 it
- * must be enabled at compile time (e.g. CFLAGS="-march=x86-64-v3" for AVX2, or
- * CFLAGS="-march=x86-64-v4 -mprefer-vector-width=512" for AVX-512) because there is no
- * run-time dispatch yet. Without it the original scalar code is used.
+ * must be enabled at compile time because there is no run-time dispatch yet. Without it the
+ * original scalar code is used. To enable it, build with
+ *     CFLAGS="-O2 -fPIC -ffp-contract=off -march=x86-64-v3"
+ * for AVX2, or for AVX-512
+ *     CFLAGS="-O2 -fPIC -ffp-contract=off -march=x86-64-v4 -mprefer-vector-width=512"
+ * CFLAGS replaces the default flags with recent versions of setuptools, so it must include
+ * -O2. -ffp-contract=off keeps the results of the scalar code the same.
  */
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__aarch64__) || defined(__FMA__))
 #define HPG_VECTORIZED 1
