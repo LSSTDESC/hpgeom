@@ -709,43 +709,64 @@ fail:
     return NULL;
 }
 
-// Sort non-negative pixel numbers with a radix sort (much faster than a comparison sort, as
-// the pixels from a query are in a limited range).  Returns false if out of memory.
-static bool sort_pixels(int64_t *pix, size_t npix) {
-    if (npix < 256) {
-        for (size_t i = 1; i < npix; i++) {
-            int64_t val = pix[i];
+// Up to this many runs are converted without allocating memory.
+#define SMALL_RUNS 256
+
+// Sort runs by the starting pixel, with a radix sort.  tmp is a work array of the same size;
+// returns whichever of the two arrays has the result.
+static ring_run *sort_runs(ring_run *runs, ring_run *tmp, size_t n) {
+    if (n <= 64) {
+        for (size_t i = 1; i < n; i++) {
+            ring_run val = runs[i];
             size_t j = i;
-            for (; j > 0 && pix[j - 1] > val; j--) pix[j] = pix[j - 1];
-            pix[j] = val;
+            for (; j > 0 && runs[j - 1].start > val.start; j--) runs[j] = runs[j - 1];
+            runs[j] = val;
         }
-        return true;
+        return runs;
     }
-    int64_t lo = pix[0], hi = pix[0];
-    for (size_t i = 1; i < npix; i++) {
-        if (pix[i] < lo) lo = pix[i];
-        if (pix[i] > hi) hi = pix[i];
+    int64_t lo = runs[0].start, hi = runs[0].start;
+    for (size_t i = 1; i < n; i++) {
+        if (runs[i].start < lo) lo = runs[i].start;
+        if (runs[i].start > hi) hi = runs[i].start;
     }
-    int64_t *tmp = malloc(npix * sizeof(int64_t));
-    if (tmp == NULL) return false;
-    int64_t *src = pix, *dst = tmp;
+    ring_run *src = runs, *dst = tmp;
     for (int shift = 0; shift < 64 && ((hi - lo) >> shift) > 0; shift += 11) {
         size_t offsets[2048] = {0};
-        for (size_t i = 0; i < npix; i++) offsets[((src[i] - lo) >> shift) & 2047]++;
+        for (size_t i = 0; i < n; i++) offsets[((src[i].start - lo) >> shift) & 2047]++;
         size_t total = 0;
         for (int i = 0; i < 2048; i++) {
-            size_t n = offsets[i];
+            size_t count = offsets[i];
             offsets[i] = total;
-            total += n;
+            total += count;
         }
-        for (size_t i = 0; i < npix; i++)
-            dst[offsets[((src[i] - lo) >> shift) & 2047]++] = src[i];
-        int64_t *swap = src;
+        for (size_t i = 0; i < n; i++)
+            dst[offsets[((src[i].start - lo) >> shift) & 2047]++] = src[i];
+        ring_run *swap = src;
         src = dst;
         dst = swap;
     }
-    if (src != pix) memcpy(pix, src, npix * sizeof(int64_t));
-    free(tmp);
+    return src;
+}
+
+// Fill pix with the sorted ring pixels in the ranges of nest pixels.
+// Whole runs are converted and sorted, because there are many fewer of them than pixels.
+// Returns false if out of memory.
+static bool fill_ring_pixels(healpix_info *hpx, i64rangeset *pixset, int64_t *pix) {
+    size_t n_range = pixset->stack->size / 2;
+    ring_run small[2 * SMALL_RUNS];
+    size_t n = nest_ranges_count_runs(hpx, pixset->stack->data, n_range);
+    ring_run *runs = small;
+    if (n > SMALL_RUNS) {
+        runs = malloc(2 * n * sizeof(ring_run));
+        if (runs == NULL) return false;
+    }
+    size_t n_run = nest_ranges_to_ring_runs(hpx, pixset->stack->data, n_range, runs);
+    ring_run *sorted = sort_runs(runs, runs + n, n_run);
+    for (size_t i = 0; i < n_run; i++) {
+        int64_t start = sorted[i].start, size = sorted[i].size;
+        for (int64_t j = 0; j < size; j++) *pix++ = start + j;
+    }
+    if (runs != small) free(runs);
     return true;
 }
 
@@ -778,14 +799,11 @@ static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_
 
         NPY_BEGIN_ALLOW_THREADS
 
-        i64rangeset_fill_buffer(pixset, npix, pix_data);
-
         if (convert) {
-            // Convert from nest to ring
-            for (size_t i = 0; i < npix; i++) pix_data[i] = nest2ring(hpx, pix_data[i]);
-
-            // And sort the pixels, as is expected.
-            sorted = sort_pixels(pix_data, npix);
+            // Convert from nest to ring, and sort the pixels as is expected.
+            sorted = fill_ring_pixels(hpx, pixset, pix_data);
+        } else {
+            i64rangeset_fill_buffer(pixset, npix, pix_data);
         }
 
         NPY_END_ALLOW_THREADS

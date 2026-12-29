@@ -477,6 +477,75 @@ int64_t xyf2ring(healpix_info *hpx, int ix, int iy, int face_num) {
     return n_before + jp - 1;
 }
 
+/* The order of the largest block of 4**k nested pixels which starts at lo and ends by hi. */
+static inline int block_order(healpix_info *hpx, int64_t lo, int64_t hi) {
+    int k = 0;
+    while (k < hpx->order && !(lo & (((int64_t)4 << (2 * k)) - 1)) &&
+           hi - lo >= ((int64_t)4 << (2 * k)))
+        k++;
+    return k;
+}
+
+/* The maximum number of runs which will be made by nest_ranges_to_ring_runs. */
+size_t nest_ranges_count_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range) {
+    size_t n = 0;
+    for (size_t j = 0; j < 2 * n_range; j += 2) {
+        for (int64_t lo = ranges[j]; lo < ranges[j + 1];) {
+            int k = block_order(hpx, lo, ranges[j + 1]);
+            // Each of the 2 * 2**k - 1 rows is one run; a row across phi = 0 is two.
+            n += ((size_t)2 << k) - 1;
+            int face_num = lo >> (2 * hpx->order);
+            if (face_num == 4) n += ((size_t)2 << k) - 1;
+            lo += (int64_t)1 << (2 * k);
+        }
+    }
+    return n;
+}
+
+/*
+ * Convert ranges of nested pixels to runs of consecutive ring pixels (not sorted).
+ *
+ * A block of 4**k nested pixels is a diamond, and each of its rows is part of one ring. This
+ * takes time proportional to the number of rows, not to the number of pixels.
+ */
+size_t nest_ranges_to_ring_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range,
+                                ring_run *runs) {
+    size_t n = 0;
+    int64_t nl4 = 4 * hpx->nside;
+    for (size_t j = 0; j < 2 * n_range; j += 2) {
+        for (int64_t lo = ranges[j]; lo < ranges[j + 1];) {
+            int k = block_order(hpx, lo, ranges[j + 1]);
+            int64_t width = (int64_t)1 << k;
+            int ix, iy, face_num;
+            nest2xyf(hpx, lo, &ix, &iy, &face_num);
+            int64_t jr = (jrll[face_num] * hpx->nside) - ix - iy - 1;
+            for (int64_t s = 0; s <= 2 * (width - 1); s++) {
+                int64_t dx = (s < width) ? 0 : s - (width - 1);
+                int64_t size = (s < width) ? s + 1 : 2 * width - 1 - s;
+                int64_t nr, n_before;
+                bool shifted;
+                get_ring_info_small(hpx, jr - s, &n_before, &nr, &shifted);
+                nr >>= 2;
+                int64_t kshift = 1 - shifted;
+                int64_t jp =
+                    (jpll[face_num] * nr + (ix + dx) - (iy + s - dx) + 1 + kshift) / 2;
+                if (jp < 1) {
+                    int64_t n_wrap = i64min(size, 1 - jp);
+                    runs[n].start = n_before + jp + nl4 - 1;
+                    runs[n++].size = n_wrap;
+                    if (n_wrap == size) continue;
+                    jp = 1;
+                    size -= n_wrap;
+                }
+                runs[n].start = n_before + jp - 1;
+                runs[n++].size = size;
+            }
+            lo += (int64_t)1 << (2 * k);
+        }
+    }
+    return n;
+}
+
 void ring2xyf(healpix_info *hpx, int64_t pix, int *ix, int *iy, int *face_num) {
     int64_t iring, iphi, kshift, nr;
     int64_t nl2 = 2 * hpx->nside;
