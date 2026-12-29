@@ -44,7 +44,7 @@ Speedups over 1.8.0, in one thread, on an Apple M2 (macOS) and on AMD EPYC 7713 
 | `reorder` | about 3x | not measured | not measured |
 | Large queries, nest ordering | 1.2–1.9x | 0.9–1.6x | 1.1–1.5x |
 | Small queries, nest ordering | 1.4–5.9x | 1.3–5.4x | 1.3–5.9x |
-| Large boxes and ellipses, ring ordering | 2.4–3.3x | 0.9–1.0x | 1.0–1.1x |
+| Large boxes, ellipses and non-convex polygons, ring ordering | 4.8–17x | 2.5–6.3x | 2.4–6.2x |
 | Convex polygon, 64 vertices | 2.8x | 2.6x | 2.7x |
 | Convex polygon, 512 vertices | 8.3x | 7.5x | 6.8x |
 | Non-convex polygon, 10,000 vertices | 11x | 10x | 10x |
@@ -53,7 +53,8 @@ The array functions were measured with 1 million elements. Large nest queries ar
 
 - Small inclusive circles and small exact convex polygons with ring ordering no longer slow down as nside increases. In tests at nside 4096 they were 12–50x and 160–320x faster, and at nside 2^17 more than 1,000x faster.
 - Large inclusive circles with ring ordering no longer have occasional very slow cases.
-- Queries release Python's global lock while building their results, so they run better from several threads. With 32 threads, large boxes with ring ordering ran 3.8x (EPYC 7713) and 6.6x (EPYC 9555) faster than in 1.8.0.
+- Boxes, ellipses and non-convex polygons with ring ordering are now converted from nest ordering a whole row of pixels at a time, so larger shapes gain the most.
+- Queries release Python's global lock while building their results, so they run better from several threads. With 32 threads, large boxes with ring ordering ran 13x (EPYC 7713) and 12x (EPYC 9555) faster than in 1.8.0, compared with 9.0x and 7.4x in one thread.
 - Some operations are slower. `vector_to_angle` takes about 25% longer, because it is now accurate near the poles. `nside_to_npixel`, `npixel_to_nside` and `order_to_nside` take about 2 µs longer per call. Small exact circles with ring ordering take up to about 10% longer, and so do non-convex polygons with few vertices on the Apple M2.
 
 ### Bug fixes
