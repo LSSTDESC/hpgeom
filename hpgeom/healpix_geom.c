@@ -57,7 +57,16 @@ static const uint16_t ctab[] = {
 static const int jrll[] = {2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4};
 static const int jpll[] = {1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7};
 
-static inline int64_t isqrt(int64_t i) { return sqrt(((double)(i)) + 0.5); }
+static inline int64_t isqrt(int64_t i) {
+    int64_t res = (int64_t)sqrt(((double)(i)) + 0.5);
+    if (i < ((int64_t)(1) << 50)) return res;
+    // Large integers are not exactly represented as doubles, so correct the rounding.
+    if (res * res > i)
+        --res;
+    else if ((res + 1) * (res + 1) <= i)
+        ++res;
+    return res;
+}
 
 static inline int ilog2(int64_t arg) {
     int res = 0;
@@ -115,6 +124,20 @@ static inline void vec3_crossprod(const vec3 *v1, const vec3 *v2, vec3 *prod) {
     prod->z = v1->x * v2->y - v1->y * v2->x;
 }
 
+/*
+ * Cross product of two unit vectors, which stays accurate when they are close together.
+ * a x b = (a - b) x (a + b) / 2, and there is no cancellation because a - b is exact.
+ */
+static inline void vec3_crossprod_near(const vec3 *v1, const vec3 *v2, vec3 *prod) {
+    vec3 d = {v1->x - v2->x, v1->y - v2->y, v1->z - v2->z};
+    if (d.x * d.x + d.y * d.y + d.z * d.z > 1e-6) {
+        vec3_crossprod(v1, v2, prod);
+        return;
+    }
+    vec3 m = {0.5 * (v1->x + v2->x), 0.5 * (v1->y + v2->y), 0.5 * (v1->z + v2->z)};
+    vec3_crossprod(&d, &m, prod);
+}
+
 static inline double vec3_dotprod(const vec3 *v1, const vec3 *v2) {
     return v1->x * v2->x + v1->y * v2->y + v1->z * v2->z;
 }
@@ -158,13 +181,6 @@ static inline void vec3_flip(vec3 *v) {
     v->z *= -1;
 }
 
-double fmodulo(double v1, double v2) {
-    // modulus function that returns values in range [0, v2)
-    if (v1 >= 0) return (v1 < v2) ? v1 : fmod(v1, v2);
-    double tmp = fmod(v1, v2) + v2;
-    return (tmp == v2) ? 0. : tmp;
-}
-
 healpix_info healpix_info_from_order(int order, enum Scheme scheme) {
     healpix_info hpx;
 
@@ -201,9 +217,10 @@ healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme) {
 
 int64_t ang2pix(healpix_info *hpx, double theta, double phi) {
     if ((theta < 0.01) || (theta > 3.14159 - 0.01)) {
-        return loc2pix(hpx, cos(theta), phi, 0.0, false);
-    } else {
+        // cos(theta) loses precision near the poles, so sin(theta) is used as well.
         return loc2pix(hpx, cos(theta), phi, sin(theta), true);
+    } else {
+        return loc2pix(hpx, cos(theta), phi, 0.0, false);
     }
 }
 
@@ -326,6 +343,10 @@ int64_t loc2pix(healpix_info *hpx, double z, double phi, double sth, bool have_s
             int64_t jm = (int64_t)(temp1 + temp2);  // index of descending edge line
             int64_t ifp = jp >> hpx->order;         // in {0,4}
             int64_t ifm = jm >> hpx->order;
+            if (ifp > 4 || ifm > 4) {  // rounding for phi just below 2*pi with |z| = 2/3
+                ifp -= 4;
+                ifm -= 4;
+            }
 
             int face_num = (ifp == ifm) ? (ifp | 4) : ((ifp < ifm) ? ifp : (ifm + 8));
 
@@ -456,6 +477,75 @@ int64_t xyf2ring(healpix_info *hpx, int ix, int iy, int face_num) {
     return n_before + jp - 1;
 }
 
+/* The order of the largest block of 4**k nested pixels which starts at lo and ends by hi. */
+static inline int block_order(healpix_info *hpx, int64_t lo, int64_t hi) {
+    int k = 0;
+    while (k < hpx->order && !(lo & (((int64_t)4 << (2 * k)) - 1)) &&
+           hi - lo >= ((int64_t)4 << (2 * k)))
+        k++;
+    return k;
+}
+
+/* The maximum number of runs which will be made by nest_ranges_to_ring_runs. */
+size_t nest_ranges_count_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range) {
+    size_t n = 0;
+    for (size_t j = 0; j < 2 * n_range; j += 2) {
+        for (int64_t lo = ranges[j]; lo < ranges[j + 1];) {
+            int k = block_order(hpx, lo, ranges[j + 1]);
+            // Each of the 2 * 2**k - 1 rows is one run; a row across phi = 0 is two.
+            n += ((size_t)2 << k) - 1;
+            int face_num = lo >> (2 * hpx->order);
+            if (face_num == 4) n += ((size_t)2 << k) - 1;
+            lo += (int64_t)1 << (2 * k);
+        }
+    }
+    return n;
+}
+
+/*
+ * Convert ranges of nested pixels to runs of consecutive ring pixels (not sorted).
+ *
+ * A block of 4**k nested pixels is a diamond, and each of its rows is part of one ring. This
+ * takes time proportional to the number of rows, not to the number of pixels.
+ */
+size_t nest_ranges_to_ring_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range,
+                                ring_run *runs) {
+    size_t n = 0;
+    int64_t nl4 = 4 * hpx->nside;
+    for (size_t j = 0; j < 2 * n_range; j += 2) {
+        for (int64_t lo = ranges[j]; lo < ranges[j + 1];) {
+            int k = block_order(hpx, lo, ranges[j + 1]);
+            int64_t width = (int64_t)1 << k;
+            int ix, iy, face_num;
+            nest2xyf(hpx, lo, &ix, &iy, &face_num);
+            int64_t jr = (jrll[face_num] * hpx->nside) - ix - iy - 1;
+            for (int64_t s = 0; s <= 2 * (width - 1); s++) {
+                int64_t dx = (s < width) ? 0 : s - (width - 1);
+                int64_t size = (s < width) ? s + 1 : 2 * width - 1 - s;
+                int64_t nr, n_before;
+                bool shifted;
+                get_ring_info_small(hpx, jr - s, &n_before, &nr, &shifted);
+                nr >>= 2;
+                int64_t kshift = 1 - shifted;
+                int64_t jp =
+                    (jpll[face_num] * nr + (ix + dx) - (iy + s - dx) + 1 + kshift) / 2;
+                if (jp < 1) {
+                    int64_t n_wrap = i64min(size, 1 - jp);
+                    runs[n].start = n_before + jp + nl4 - 1;
+                    runs[n++].size = n_wrap;
+                    if (n_wrap == size) continue;
+                    jp = 1;
+                    size -= n_wrap;
+                }
+                runs[n].start = n_before + jp - 1;
+                runs[n++].size = size;
+            }
+            lo += (int64_t)1 << (2 * k);
+        }
+    }
+    return n;
+}
+
 void ring2xyf(healpix_info *hpx, int64_t pix, int *ix, int *iy, int *face_num) {
     int64_t iring, iphi, kshift, nr;
     int64_t nl2 = 2 * hpx->nside;
@@ -513,6 +603,17 @@ double ring2z(healpix_info *hpx, int64_t ring) {
     return ring * ring * hpx->fact2 - 1;
 }
 
+/* The sine of the colatitude of a ring. */
+static double ring2sth(healpix_info *hpx, int64_t ring) {
+    if (ring > 2 * hpx->nside) ring = 4 * hpx->nside - ring;
+    if (ring < hpx->nside) {
+        double tmp = ring * ring * hpx->fact2;
+        return sqrt(tmp * (2. - tmp));
+    }
+    double z = (2 * hpx->nside - ring) * hpx->fact1;
+    return sqrt((1. - z) * (1. + z));
+}
+
 int64_t spread_bits64(int v) {
     return (int64_t)(utab[v & 0xff]) | ((int64_t)(utab[(v >> 8) & 0xff]) << 16) |
            ((int64_t)(utab[(v >> 16) & 0xff]) << 32) |
@@ -558,6 +659,15 @@ int64_t ring_above(healpix_info *hpx, double z) {
     return (z > 0) ? iring : 4 * hpx->nside - iring - 1;
 }
 
+/* As ring_above(), but also accurate near the poles, where cos(theta) loses precision. */
+static int64_t ring_above_theta(healpix_info *hpx, double theta) {
+    double z = cos(theta);
+    if (fabs(z) <= 0.99) return ring_above(hpx, z);
+    double sth = fabs(sin(theta));
+    int64_t iring = (int64_t)(hpx->nside * sth / sqrt((1.0 + fabs(z)) / 3.));
+    return (z > 0) ? iring : 4 * hpx->nside - iring - 1;
+}
+
 void get_ring_info_small(healpix_info *hpx, int64_t ring, int64_t *startpix, int64_t *ringpix,
                          bool *shifted) {
     if (ring < hpx->nside) {
@@ -576,8 +686,50 @@ void get_ring_info_small(healpix_info *hpx, int64_t ring, int64_t *startpix, int
     }
 }
 
-inline double cosdist_zphi(double z1, double phi1, double z2, double phi2) {
+static inline double cosdist_zphi(double z1, double phi1, double z2, double phi2) {
     return z1 * z2 + cos(phi1 - phi2) * sqrt((1.0 - z1 * z1) * (1.0 - z2 * z2));
+}
+
+/*
+ * The cosine of small distances rounds to 1 (or close to it), and so (squared) chord lengths
+ * are used instead for shapes that are smaller than SMALL_RADIUS.
+ */
+#define SMALL_RADIUS 1e-3
+
+static inline double chord2_from_angle(double angle) {
+    double s = 2.0 * sin(0.5 * angle);
+    return s * s;
+}
+
+static inline double chord2_zsphi(double z1, double sth1, double phi1, double z2, double sth2,
+                                  double phi2) {
+    double dz = z1 - z2, ds = sth1 - sth2, s = sin(0.5 * (phi1 - phi2));
+    return dz * dz + ds * ds + 4.0 * sth1 * sth2 * s * s;
+}
+
+static inline void pix2zsphi(healpix_info *hpx, int64_t pix, double *z, double *sth,
+                             double *phi) {
+    bool have_sth;
+    pix2loc(hpx, pix, z, phi, sth, &have_sth);
+    if (!have_sth) *sth = sqrt((1.0 - *z) * (1.0 + *z));
+}
+
+/* A disk, to check if it contains pixel centers.  The limit is either on the cosine of the
+   distance, or on the squared chord length if small is set. */
+typedef struct disk_limit {
+    double z, sth, phi;
+    double limit;
+    bool small;
+} disk_limit;
+
+static inline bool disk_contains(const disk_limit *disk, healpix_info *hpx, int64_t pix) {
+    double z, phi, sth;
+    if (disk->small) {
+        pix2zsphi(hpx, pix, &z, &sth, &phi);
+        return chord2_zsphi(z, sth, phi, disk->z, disk->sth, disk->phi) < disk->limit;
+    }
+    pix2zphi(hpx, pix, &z, &phi);
+    return cosdist_zphi(z, phi, disk->z, disk->phi) > disk->limit;
 }
 
 /* Short note on the "zone":
@@ -650,9 +802,8 @@ void check_pixel_nest(int o, int order_, int omax, int zone, i64rangeset *pixset
     }
 }
 
-bool check_pixel_ring(healpix_info *hpx1, healpix_info *hpx2, int64_t pix, int64_t nr,
-                      int64_t ipix1, int fct, double cz, double cphi, double cosrp2,
-                      int64_t cpix) {
+static bool check_pixel_ring(healpix_info *hpx1, healpix_info *hpx2, int64_t pix, int64_t nr,
+                             int64_t ipix1, int fct, const disk_limit *disk, int64_t cpix) {
     if (pix >= nr) pix -= nr;
     if (pix < 0) pix += nr;
     pix += ipix1;
@@ -661,21 +812,59 @@ bool check_pixel_ring(healpix_info *hpx1, healpix_info *hpx2, int64_t pix, int64
     pix2xyf(hpx1, pix, &px, &py, &pf);
     for (int i = 0; i < fct - 1; i++) {  // go along the 4 edges
         int64_t ox = fct * px, oy = fct * py;
-        double pz, pphi;
-        pix2zphi(hpx2, xyf2pix(hpx2, ox + i, oy, pf), &pz, &pphi);
-        if (cosdist_zphi(pz, pphi, cz, cphi) > cosrp2)  // overlap
+        // overlap if any of these are in the disk
+        if (disk_contains(disk, hpx2, xyf2pix(hpx2, ox + i, oy, pf))) return false;
+        if (disk_contains(disk, hpx2, xyf2pix(hpx2, ox + fct - 1, oy + i, pf))) return false;
+        if (disk_contains(disk, hpx2, xyf2pix(hpx2, ox + fct - 1 - i, oy + fct - 1, pf)))
             return false;
-        pix2zphi(hpx2, xyf2pix(hpx2, ox + fct - 1, oy + i, pf), &pz, &pphi);
-        if (cosdist_zphi(pz, pphi, cz, cphi) > cosrp2)  // overlap
-            return false;
-        pix2zphi(hpx2, xyf2pix(hpx2, ox + fct - 1 - i, oy + fct - 1, pf), &pz, &pphi);
-        if (cosdist_zphi(pz, pphi, cz, cphi) > cosrp2)  // overlap
-            return false;
-        pix2zphi(hpx2, xyf2pix(hpx2, ox, oy + fct - 1 - i, pf), &pz, &pphi);
-        if (cosdist_zphi(pz, pphi, cz, cphi) > cosrp2)  // overlap
-            return false;
+        if (disk_contains(disk, hpx2, xyf2pix(hpx2, ox, oy + fct - 1 - i, pf))) return false;
     }
     return true;
+}
+
+/*
+ * Fill the (empty) stack with the pixels from which to start a search with nest ordering, and
+ * return their order.  The shape, including any safety distance, must be within radius of cen.
+ *
+ * A pixel and its neighbors cover everything within ~0.69 / nside of any point in the pixel.
+ * So the search for a small shape can start from these rather than from the 12 base pixels.
+ */
+static int push_start_pixels(healpix_info *hpx, const vec3 *cen, double radius, i64stack *stk,
+                             int *status, char *err) {
+    int64_t pixels[12];
+    int npixels = 0;
+    int order = hpx->order;
+    while (order > 1 && !((radius + 1e-14) * ((int64_t)1 << order) < 0.5)) order--;
+
+    if (order > 1) {
+        healpix_info start = healpix_info_from_order(order, NEST);
+        int64_t neigh[8];
+        i64stack result = {0};
+        result.size = result.allocated_size = 8;
+        result.data = neigh;
+        vec3 v = *cen;
+        pixels[npixels++] = vec2pix(&start, &v);
+        neighbors(&start, pixels[0], &result, status, err);
+        if (!*status) return 0;
+        for (int i = 0; i < 8; i++) {
+            // Insert in order, skipping missing neighbors.
+            if (neigh[i] < 0) continue;
+            int j = npixels++;
+            for (; j > 0 && pixels[j - 1] > neigh[i]; j--) pixels[j] = pixels[j - 1];
+            pixels[j] = neigh[i];
+        }
+    } else {
+        order = 0;
+        for (int i = 0; i < 12; i++) pixels[npixels++] = i;
+    }
+    // The pixels are taken from the end of the stack.
+    for (int i = npixels - 1; i >= 0; i--) {
+        i64stack_push(stk, pixels[i], status, err);
+        if (!*status) return 0;
+        i64stack_push(stk, order, status, err);
+        if (!*status) return 0;
+    }
+    return order;
 }
 
 void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radius, int fact,
@@ -708,17 +897,21 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
             rbig = HPG_PI;
         }
 
-        double cosrsmall = cos(rsmall);
+        bool small = (radius < SMALL_RADIUS);
         double cosrbig = cos(rbig);
+        double chord2big = chord2_from_angle(rbig);
 
         double z0 = cos(ptg_theta);
+        double sth0 = sin(ptg_theta);
         double xa = 1.0 / sqrt((1 - z0) * (1 + z0));
 
-        int64_t cpix = loc2pix(hpx, z0, ptg_phi, 0., false);
+        disk_limit disk = {z0, sth0, ptg_phi, small ? chord2_from_angle(rsmall) : cos(rsmall),
+                           small};
+
+        int64_t cpix = ang2pix(hpx, ptg_theta, ptg_phi);
 
         double rlat1 = ptg_theta - rsmall;
-        double zmax = cos(rlat1);
-        int64_t irmin = ring_above(hpx, zmax) + 1;
+        int64_t irmin = ring_above_theta(hpx, rlat1) + 1;
 
         if ((rlat1 <= 0) && (irmin > 1)) {  // north pole in the disk
             int64_t sp, rp;
@@ -730,20 +923,34 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         if ((fct > 1) && (rlat1 > 0)) irmin = i64max((int64_t)1, irmin - 1);
 
         double rlat2 = ptg_theta + rsmall;
-        double zmin = cos(rlat2);
-        int64_t irmax = ring_above(hpx, zmin);
+        int64_t irmax = ring_above_theta(hpx, rlat2);
 
         if ((fct > 1) && (rlat2 < HPG_PI)) irmax = i64min(4 * hpx->nside - 1, irmax + 1);
 
         for (int64_t iz = irmin; iz <= irmax; ++iz) {
             double z = ring2z(hpx, iz);
-            double x = (cosrbig - z * z0) * xa;
-            double ysq = 1 - z * z - x * x;
             double dphi = -1;
-            if (ysq <= 0) {  // no intersection, ring completely inside or outside
-                dphi = (fct == 1) ? 0 : HPG_PI - 1e-15;
+            bool fullcircle = false;
+            if (small) {
+                double sth = ring2sth(hpx, iz);
+                double num = chord2big - (z - z0) * (z - z0) - (sth - sth0) * (sth - sth0);
+                double den = 4.0 * sth * sth0;
+                if (num >= den) {  // ring completely inside
+                    fullcircle = true;
+                    dphi = HPG_PI - 1e-15;
+                } else if (num > 0) {
+                    dphi = 2.0 * asin(sqrt(num / den));
+                }
             } else {
-                dphi = atan2(sqrt(ysq), x);
+                double x = (cosrbig - z * z0) * xa;
+                double ysq = 1 - z * z - x * x;
+                if (ysq <= 0) {  // no intersection, ring completely inside or outside
+                    // The ring is outside if x > 0, and no pixels need to be checked.
+                    fullcircle = (fct != 1) && (x < 0);
+                    dphi = fullcircle ? HPG_PI - 1e-15 : 0;
+                } else {
+                    dphi = atan2(sqrt(ysq), x);
+                }
             }
             if (dphi > 0) {
                 int64_t nr, ipix1;
@@ -757,14 +964,20 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
                     (int64_t)floor((nr / HPG_TWO_PI) * (ptg_phi - dphi) - shift) + 1;
                 int64_t ip_hi = (int64_t)floor((nr / HPG_TWO_PI) * (ptg_phi + dphi) - shift);
 
+                // Make sure that the full ring is covered (healpy issue 968).
+                if (fullcircle && (ip_hi - ip_lo < nr - 1)) {
+                    if (ip_lo > 0)
+                        --ip_lo;
+                    else
+                        ++ip_hi;
+                }
+
                 if (fct > 1) {
                     while ((ip_lo <= ip_hi) &&
-                           check_pixel_ring(hpx, &hpx2, ip_lo, nr, ipix1, fct, z0, ptg_phi,
-                                            cosrsmall, cpix))
+                           check_pixel_ring(hpx, &hpx2, ip_lo, nr, ipix1, fct, &disk, cpix))
                         ++ip_lo;
                     while ((ip_hi > ip_lo) &&
-                           check_pixel_ring(hpx, &hpx2, ip_hi, nr, ipix1, fct, z0, ptg_phi,
-                                            cosrsmall, cpix))
+                           check_pixel_ring(hpx, &hpx2, ip_hi, nr, ipix1, fct, &disk, cpix))
                         --ip_hi;
                 }
 
@@ -812,20 +1025,31 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         struct healpix_info base[MAX_ORDER + 1];
         double crpdr[MAX_ORDER + 1], crmdr[MAX_ORDER + 1];
         double cosrad = cos(radius);
-        for (int o = 0; o <= omax; o++) {
-            base[o] = healpix_info_from_order(o, NEST);
-            double dr = max_pixrad(&base[o]);  // safety distance
-            crpdr[o] = ((radius + dr) > HPG_PI) ? -1.0 : cos(radius + dr);
-            crmdr[o] = ((radius - dr) < 0.) ? 1.0 : cos(radius - dr);
-        }
-
+        bool small = (radius < SMALL_RADIUS);
+        double ptg_sth = sin(ptg_theta);
+        double chord2 = chord2_from_angle(radius);
+        double chord2pdr[MAX_ORDER + 1], chord2mdr[MAX_ORDER + 1];
         stk = i64stack_new(2 * (12 + 3 * omax), status, err);
         if (!*status) goto cleanup_nest;
-        for (int i = 0; i < 12; i++) {
-            i64stack_push(stk, (int64_t)(11 - i), status, err);
-            if (!*status) goto cleanup_nest;
-            i64stack_push(stk, 0, status, err);
-            if (!*status) goto cleanup_nest;
+        pointing ptg = {ptg_theta, ptg_phi};
+        vec3 cen;
+        vec3_from_pointing(&ptg, &cen);
+        double extent = radius;
+        if (inclusive) {
+            healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+            extent += max_pixrad(&hpxmax);
+        }
+        int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
+        if (!*status) goto cleanup_nest;
+
+        for (int o = ostart; o <= omax; o++) {
+            base[o] = healpix_info_from_order(o, NEST);
+            double dr = max_pixrad(&base[o]);  // safety distance
+            chord2pdr[o] = chord2_from_angle(radius + dr);
+            chord2mdr[o] = ((radius - dr) < 0.) ? 0.0 : chord2_from_angle(radius - dr);
+            // Below -1 so that a pixel center at the antipode is never rejected.
+            crpdr[o] = ((radius + dr) >= HPG_PI) ? -2.0 : cos(radius + dr);
+            crmdr[o] = ((radius - dr) < 0.) ? 1.0 : cos(radius - dr);
         }
 
         int stacktop = 0;  // a place to save a stack position
@@ -837,6 +1061,18 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
             int o = (int)temp;
 
             double pix_z, pix_phi;
+            if (small) {
+                double pix_sth;
+                pix2zsphi(&base[o], pix, &pix_z, &pix_sth, &pix_phi);
+                double c2 = chord2_zsphi(ptg_z, ptg_sth, ptg_phi, pix_z, pix_sth, pix_phi);
+                if (c2 < chord2pdr[o]) {
+                    int zone = (c2 > chord2) ? 1 : ((c2 >= chord2mdr[o]) ? 2 : 3);
+                    check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive,
+                                     &stacktop, status, err);
+                    if (!*status) goto cleanup_nest;
+                }
+                continue;
+            }
             pix2zphi(&base[o], pix, &pix_z, &pix_phi);
             // cosine of angular distance between pixel center and disk center
             double cangdist = cosdist_zphi(ptg_z, ptg_phi, pix_z, pix_phi);
@@ -1074,7 +1310,13 @@ static void find_enclosing_circle(vec3arr *point, vec3 *center, double *cosrad) 
     }
 }
 
-void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
+/*
+ * Pixels in the intersection of a set of disks.  The colatitude range [theta_lo, theta_hi]
+ * must contain all of the intersection, and is used to limit the rings that are searched with
+ * ring ordering.
+ */
+void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta_lo,
+                     double theta_hi, const vec3 *bound_cen, double bound_radius, int fact,
                      i64rangeset *pixset, int *status, char *err) {
     *status = 1;
     bool inclusive = (fact != 0);
@@ -1083,7 +1325,8 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
     pixset->stack->size = 0;
 
     if (hpx->scheme == RING) {
-        dblarr *z0 = NULL, *xa = NULL, *cosrsmall = NULL, *cosrbig = NULL;
+        dblarr *z0 = NULL, *xa = NULL, *cosrbig = NULL;
+        disk_limit *disks = NULL;
         pointingarr *ptg = NULL;
         i64stack *cpix = NULL;
         i64rangeset *tr = NULL;
@@ -1104,13 +1347,22 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
         tr = i64rangeset_new(status, err);
         if (!*status) goto cleanup_ring;
 
+        // One extra ring on each side allows for rounding.
         int64_t irmin = 1, irmax = 4 * hpx->nside - 1;
+        if (theta_lo - rpbig > 0.0)
+            irmin = i64max(irmin, ring_above_theta(hpx, theta_lo - rpbig) - 1);
+        if (theta_hi + rpbig < HPG_PI)
+            irmax = i64min(irmax, ring_above_theta(hpx, theta_hi + rpbig) + 2);
         z0 = dblarr_new(nv, status, err);
         if (!*status) goto cleanup_ring;
         xa = dblarr_new(nv, status, err);
         if (!*status) goto cleanup_ring;
-        cosrsmall = dblarr_new(nv, status, err);
-        if (!*status) goto cleanup_ring;
+        disks = (disk_limit *)malloc(nv * sizeof(disk_limit));
+        if (disks == NULL) {
+            snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+            *status = 0;
+            goto cleanup_ring;
+        }
         cosrbig = dblarr_new(nv, status, err);
         if (!*status) goto cleanup_ring;
         ptg = pointingarr_new(nv, status, err);
@@ -1125,13 +1377,13 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
                 double rbig = dblmin(HPG_PI, rad[i] + rpbig);
                 pointing pnt;
                 pointing_from_vec3(&norm->data[i], &pnt);
-                cosrsmall->data[counter] = cos(rsmall);
                 cosrbig->data[counter] = cos(rbig);
                 double cth = cos(pnt.theta);
+                disk_limit disk = {cth, sin(pnt.theta), pnt.phi, cos(rsmall), false};
+                disks[counter] = disk;
                 z0->data[counter] = cth;
                 if (fct > 1) {
-                    cpix->data[counter] = loc2pix(hpx, cth, pnt.phi, 0, false);
-                    if (!*status) goto cleanup_ring;
+                    cpix->data[counter] = ang2pix(hpx, pnt.theta, pnt.phi);
                 }
                 xa->data[counter] = 1.0 / sqrt((1 - cth) * (1 + cth));
                 ptg->data[counter].theta = pnt.theta;
@@ -1139,15 +1391,13 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
                 counter++;
 
                 double rlat1 = pnt.theta - rsmall;
-                double zmax = cos(rlat1);
-                int64_t irmin_t = (rlat1 <= 0) ? 1 : ring_above(hpx, zmax) + 1;
+                int64_t irmin_t = (rlat1 <= 0) ? 1 : ring_above_theta(hpx, rlat1) + 1;
 
                 if ((fct > 1) && (rlat1 > 0)) irmin_t = i64max((int64_t)1, irmin_t - 1);
 
                 double rlat2 = pnt.theta + rsmall;
-                double zmin = cos(rlat2);
                 int64_t irmax_t =
-                    (rlat2 >= HPG_PI) ? 4 * hpx->nside - 1 : ring_above(hpx, zmin);
+                    (rlat2 >= HPG_PI) ? 4 * hpx->nside - 1 : ring_above_theta(hpx, rlat2);
 
                 if ((fct > 1) && (rlat2 < HPG_PI))
                     irmax_t = i64min(4 * hpx->nside - 1, irmax_t + 1);
@@ -1159,6 +1409,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
 
         for (int64_t iz = irmin; iz <= irmax; iz++) {
             double z = ring2z(hpx, iz);
+            double sth = ring2sth(hpx, iz);  // 1 - z * z is inaccurate near the poles
             int64_t ipix1, nr;
             bool shifted;
             get_ring_info_small(hpx, iz, &ipix1, &nr, &shifted);
@@ -1168,7 +1419,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
             if (!*status) goto cleanup_ring;
             for (size_t j = 0; j < counter; j++) {
                 double x = (cosrbig->data[j] - z * z0->data[j]) * xa->data[j];
-                double ysq = 1.0 - z * z - x * x;
+                double ysq = sth * sth - x * x;
                 if (ysq > 0) {
                     double dphi = atan2(sqrt(ysq), x);
                     int64_t ip_lo =
@@ -1179,13 +1430,11 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
                         (nr * HPG_INV_TWOPI) * (ptg->data[j].phi + dphi) - shift);
                     if (fct > 1) {
                         while ((ip_lo <= ip_hi) &&
-                               check_pixel_ring(hpx, &hpx2, ip_lo, nr, ipix1, fct, z0->data[j],
-                                                ptg->data[j].phi, cosrsmall->data[j],
+                               check_pixel_ring(hpx, &hpx2, ip_lo, nr, ipix1, fct, &disks[j],
                                                 cpix->data[j]))
                             ++ip_lo;
                         while ((ip_hi > ip_lo) &&
-                               check_pixel_ring(hpx, &hpx2, ip_hi, nr, ipix1, fct, z0->data[j],
-                                                ptg->data[j].phi, cosrsmall->data[j],
+                               check_pixel_ring(hpx, &hpx2, ip_hi, nr, ipix1, fct, &disks[j],
                                                 cpix->data[j]))
                             --ip_hi;
                     }
@@ -1210,7 +1459,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
     cleanup_ring:
         if (z0 != NULL) dblarr_delete(z0);
         if (xa != NULL) dblarr_delete(xa);
-        if (cosrsmall != NULL) dblarr_delete(cosrsmall);
+        if (disks != NULL) free(disks);
         if (cosrbig != NULL) dblarr_delete(cosrbig);
         if (ptg != NULL) pointingarr_delete(ptg);
         if (tr != NULL) i64rangeset_delete(tr);
@@ -1221,6 +1470,8 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
         dblarr *crlimit1[MAX_ORDER + 1];
         dblarr *crlimit2[MAX_ORDER + 1];
         i64stack *stk = NULL;
+        int *active = NULL;
+        int nactive[MAX_ORDER + 2];
 
         for (int o = 0; o <= MAX_ORDER; o++) {
             crlimit0[o] = NULL;
@@ -1234,10 +1485,31 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
         }
         int omax = hpx->order + oplus;  // the order up to which we test
 
+        // The disks to check for the pixels at each order; the search is depth-first and so
+        // these are set by the parent of the current pixel.
+        active = (int *)malloc((omax + 2) * nv * sizeof(int));
+        if (active == NULL) {
+            snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+            *status = 0;
+            goto cleanup_nest;
+        }
+        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+        if (!*status) goto cleanup_nest;
+        double extent = bound_radius;
+        if (inclusive) {
+            healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+            extent += max_pixrad(&hpxmax);
+        }
+        int ostart = push_start_pixels(hpx, bound_cen, extent, stk, status, err);
+        if (!*status) goto cleanup_nest;
+
+        for (size_t i = 0; i < nv; i++) active[ostart * nv + i] = (int)i;
+        nactive[ostart] = (int)nv;
+
         // TODO: ignore all disks with radius>=pi
 
         struct healpix_info base[MAX_ORDER + 1];
-        for (int o = 0; o <= MAX_ORDER; o++) {  // prepare data at the required orders
+        for (int o = ostart; o <= omax; o++) {  // prepare data at the required orders
             base[o] = healpix_info_from_order(o, NEST);
             crlimit0[o] = dblarr_new(nv, status, err);
             if (!*status) goto cleanup_nest;
@@ -1249,19 +1521,12 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
             double dr = max_pixrad(&base[o]);  // safety distance
 
             for (size_t i = 0; i < nv; i++) {
-                crlimit0[o]->data[i] = (rad[i] + dr > HPG_PI) ? -1.0 : cos(rad[i] + dr);
-                crlimit1[o]->data[i] = (o == 0) ? cos(rad[i]) : crlimit1[0]->data[i];
+                crlimit0[o]->data[i] = (rad[i] + dr >= HPG_PI) ? -2.0 : cos(rad[i] + dr);
+                // Allow for the rounding of the cosine, so that no pixels are missed.
+                if (rad[i] + dr < SMALL_RADIUS) crlimit0[o]->data[i] -= 1e-15;
+                crlimit1[o]->data[i] = (o == ostart) ? cos(rad[i]) : crlimit1[ostart]->data[i];
                 crlimit2[o]->data[i] = (rad[i] - dr < 0.) ? 1.0 : cos(rad[i] - dr);
             }
-        }
-
-        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-        if (!*status) goto cleanup_nest;
-        for (int i = 0; i < 12; i++) {
-            i64stack_push(stk, (int64_t)(11 - i), status, err);
-            if (!*status) goto cleanup_nest;
-            i64stack_push(stk, 0, status, err);
-            if (!*status) goto cleanup_nest;
         }
 
         int stacktop = 0;  // a place to save a stack position
@@ -1273,22 +1538,26 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
             int o = (int)temp;
             vec3 pv = pix2vec(&base[o], pix);
 
-            size_t zone = 3;
-            for (size_t i = 0; i < nv; i++) {
+            // The disks that contain all of the parent pixel also contain all of this one,
+            // so only the others need to be checked.
+            const int *check = &active[o * nv];
+            int *check_next = &active[(o + 1) * nv];
+            int ncheck_next = 0;
+            int zone = 3;
+            for (int k = 0; k < nactive[o]; k++) {
+                int i = check[k];
                 double crad = vec3_dotprod(&pv, &norm->data[i]);
-                double crlim;
-                for (size_t iz = 0; iz < zone; iz++) {
-                    if (iz == 0) {
-                        crlim = crlimit0[o]->data[i];
-                    } else if (iz == 1) {
-                        crlim = crlimit1[o]->data[i];
-                    } else {
-                        crlim = crlimit2[o]->data[i];
-                    }
-                    if (crad < crlim)
-                        if ((zone = iz) == 0) goto bailout;
+                if (crad < crlimit0[o]->data[i]) goto bailout;
+                if (crad < crlimit1[o]->data[i]) {
+                    zone = 1;
+                } else if (crad < crlimit2[o]->data[i]) {
+                    zone = intmin(zone, 2);
+                } else {
+                    continue;
                 }
+                check_next[ncheck_next++] = i;
             }
+            nactive[o + 1] = ncheck_next;
             check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive, &stacktop,
                              status, err);
             if (!*status) goto cleanup_nest;
@@ -1300,6 +1569,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
             if (crlimit1[o] != NULL) dblarr_delete(crlimit1[o]);
             if (crlimit2[o] != NULL) dblarr_delete(crlimit2[o]);
         }
+        if (active != NULL) free(active);
         if (stk != NULL) i64stack_delete(stk);
     }
 }
@@ -1336,6 +1606,17 @@ typedef struct poly_edge {
     vec3 c;              /* normalized mid, center of bounding cap */
     double cos_h, sin_h; /* cos/sin of the half-length of the arc */
 } poly_edge;
+
+/* The z extent of an edge, used to find pairs of edges which may cross. */
+typedef struct poly_zrange {
+    double lo, hi;
+    size_t edge;
+} poly_zrange;
+
+static int poly_zrange_compare(const void *a, const void *b) {
+    double lo_a = ((const poly_zrange *)a)->lo, lo_b = ((const poly_zrange *)b)->lo;
+    return (lo_a > lo_b) - (lo_a < lo_b);
+}
 
 typedef struct poly_node {
     int64_t pix;
@@ -1387,7 +1668,7 @@ static bool poly_reserve_edges(size_t **elist, size_t *ealloc, size_t need, int 
 static void poly_edge_init(poly_edge *e, const vec3 *a, const vec3 *b) {
     e->a = *a;
     e->b = *b;
-    vec3_crossprod(a, b, &e->n);
+    vec3_crossprod_near(a, b, &e->n);
     double nn = vec3_length(&e->n);
     vec3_scale(&e->n, 1.0 / nn, &e->n);
     vec3_crossprod(&e->n, a, &e->ta);
@@ -1402,12 +1683,16 @@ static void poly_edge_init(poly_edge *e, const vec3 *a, const vec3 *b) {
 }
 
 /* Is the arc within angular distance dr of the unit vector v? */
-static inline bool poly_edge_near(const poly_edge *e, const vec3 *v, double cosdr,
+static inline bool poly_edge_near(const poly_edge *e, const vec3 *v, double chord2,
                                   double sindr) {
     if (vec3_dotprod(v, &e->ta) >= 0.0 && vec3_dotprod(v, &e->tb) >= 0.0) {
         return fabs(vec3_dotprod(v, &e->n)) <= sindr;
     }
-    return (vec3_dotprod(v, &e->a) >= cosdr) || (vec3_dotprod(v, &e->b) >= cosdr);
+    // Compare chord lengths because cos(dr) rounds to 1 for the smallest pixels.
+    vec3 da, db;
+    vec3_subtract(v, &e->a, &da);
+    vec3_subtract(v, &e->b, &db);
+    return (vec3_dotprod(&da, &da) <= chord2) || (vec3_dotprod(&db, &db) <= chord2);
 }
 
 /* Exact angular distance from v to the arc. */
@@ -1444,7 +1729,7 @@ static inline bool poly_arc_crosses(const vec3 *p, const vec3 *q, const vec3 *np
 static bool poly_segment_parity(const vec3 *p, const vec3 *q, const poly_edge *edges,
                                 const size_t *idx, size_t cnt) {
     vec3 npq;
-    vec3_crossprod(p, q, &npq);
+    vec3_crossprod_near(p, q, &npq);
     vec3 mpq;
     vec3_add(p, q, &mpq);
     bool parity = false;
@@ -1485,7 +1770,7 @@ static bool poly_path_parity(const vec3 *p, const vec3 *q, const poly_edge *edge
         return poly_segment_parity(p, q, edges, idx, cnt);
 
     vec3 npq;
-    vec3_crossprod(p, q, &npq);
+    vec3_crossprod_near(p, q, &npq);
     double nn = vec3_length(&npq);
     vec3 dpq;
     vec3_subtract(p, q, &dpq);
@@ -1600,6 +1885,19 @@ static void poly_check_pixel(int o, int order_, int omax, int zone, i64rangeset 
     }
 }
 
+/* A circle that includes all of the vertices, and so also the polygon if it is small. */
+static void bounding_cap(const vec3 *vv, size_t nv, vec3 *cen, double *radius) {
+    *cen = vv[0];
+    for (size_t i = 1; i < nv; i++) vec3_add(cen, &vv[i], cen);
+    vec3_normalize(cen);
+    *radius = 0.0;
+    for (size_t i = 0; i < nv; i++) {
+        double d = vec3_angle(cen, &vv[i]);
+        if (d > *radius) *radius = d;
+    }
+    if (!(*radius < 1.0)) *radius = HPG_PI;
+}
+
 void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fact,
                                     i64rangeset *pixset, int *status, char *err) {
     *status = 1;
@@ -1608,7 +1906,9 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     vec3 *vv = NULL;
     poly_edge *edges = NULL;
     size_t *elist = NULL;
+    poly_zrange *zranges = NULL;
     poly_nodestack stk = {0, 0, NULL};
+    i64stack *start = NULL;
 
     if (hpx->scheme == RING) {
         snprintf(err, ERR_SIZE, "Non-convex polygons are only supported with nest ordering.");
@@ -1649,8 +1949,8 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
             goto cleanup;
         }
         vec3 nin_, nout, tin, tout, tc;
-        vec3_crossprod(a, b, &nin_);
-        vec3_crossprod(b, c, &nout);
+        vec3_crossprod_near(a, b, &nin_);
+        vec3_crossprod_near(b, c, &nout);
         vec3_crossprod(&nin_, b, &tin);
         vec3_crossprod(&nout, b, &tout);
         vec3_crossprod(&tin, &tout, &tc);
@@ -1680,10 +1980,34 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     }
     for (size_t i = 0; i < ne; i++) poly_edge_init(&edges[i], &vv[i], &vv[(i + 1) % nv]);
 
-    /* Simplicity: no two non-adjacent edges may cross. */
+    /*
+     * Simplicity: no two non-adjacent edges may cross.  With the edges sorted by the lower
+     * limit in z of their bounding caps, each edge only has to be compared to the edges that
+     * follow until they start above its upper limit.
+     */
+    zranges = (poly_zrange *)malloc(ne * sizeof(poly_zrange));
+    if (zranges == NULL) {
+        snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+        *status = 0;
+        goto cleanup;
+    }
     for (size_t i = 0; i < ne; i++) {
-        for (size_t j = i + 2; j < ne; j++) {
-            if (i == 0 && j == ne - 1) continue;  // adjacent through the closure
+        const poly_edge *e = &edges[i];
+        double theta = atan2(sqrt(e->c.x * e->c.x + e->c.y * e->c.y), e->c.z);
+        double half = atan2(e->sin_h, e->cos_h);
+        zranges[i].lo = (theta + half < HPG_PI) ? cos(theta + half) - 1e-14 : -2.0;
+        zranges[i].hi = (theta - half > 0.0) ? cos(theta - half) + 1e-14 : 2.0;
+        zranges[i].edge = i;
+    }
+    qsort(zranges, ne, sizeof(poly_zrange), poly_zrange_compare);
+    for (size_t k = 0; k < ne; k++) {
+        for (size_t l = k + 1; l < ne && zranges[l].lo <= zranges[k].hi; l++) {
+            size_t i = zranges[k].edge, j = zranges[l].edge;
+            if (i > j) {
+                i = zranges[l].edge;
+                j = zranges[k].edge;
+            }
+            if (j == i + 1 || (i == 0 && j == ne - 1)) continue;  // adjacent
             if (poly_edges_intersect(&edges[i], &edges[j])) {
                 snprintf(err, ERR_SIZE, "Polygon is not simple (edges %zu and %zu cross).", i,
                          j);
@@ -1719,11 +2043,12 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     int omax = hpx->order + oplus;
 
     struct healpix_info base[MAX_ORDER + 1];
-    double cosdr[MAX_ORDER + 1], sindr[MAX_ORDER + 1];
+    double chord2[MAX_ORDER + 1], sindr[MAX_ORDER + 1];
     for (int o = 0; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         double dr = max_pixrad(&base[o]) * (1.0 + 1e-10) + 1e-15;  // safety distance
-        cosdr[o] = cos(dr);
+        double chord = 2.0 * sin(0.5 * dr);
+        chord2[o] = chord * chord;
         sindr[o] = sin(dr);
     }
 
@@ -1738,16 +2063,18 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     for (size_t k = 0; k < ne; k++) elist[k] = k;
     size_t esize = ne;
 
-    bool base_inside[12];
-    for (int i = 0; i < 12; i++) {
-        vec3 c = pix2vec(&base[0], i);
-        base_inside[i] = !poly_path_parity_all(&ref, &c, edges, ne);  // ref is inside
-    }
-
-    for (int i = 0; i < 12; i++) {
+    start = i64stack_new(24, status, err);
+    if (!*status) goto cleanup;
+    vec3 bound_cen;
+    double bound_radius;
+    bounding_cap(vv, nv, &bound_cen, &bound_radius);
+    if (inclusive) bound_radius += 2.0 * max_pixrad(&base[omax]);
+    int ostart = push_start_pixels(hpx, &bound_cen, bound_radius, start, status, err);
+    if (!*status) goto cleanup;
+    for (size_t i = 0; i < start->size; i += 2) {
         poly_node node = {0};
-        node.pix = 11 - i;
-        node.order = 0;
+        node.pix = start->data[i];
+        node.order = ostart;
         node.root = true;
         node.par_off = 0;
         node.par_cnt = ne;
@@ -1765,7 +2092,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         vec3 v = pix2vec(&base[o], node.pix);
         bool inside;
         if (node.root) {
-            inside = base_inside[node.pix];
+            inside = !poly_path_parity_all(&ref, &v, edges, ne);  // ref is inside
         } else {
             bool flip = poly_path_parity(&node.parent_center, &v, edges, &elist[node.par_off],
                                          node.par_cnt);
@@ -1777,7 +2104,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         size_t my_off = esize, my_cnt = 0;
         for (size_t k = 0; k < node.par_cnt; k++) {
             size_t ie = elist[node.par_off + k];
-            if (poly_edge_near(&edges[ie], &v, cosdr[o], sindr[o]))
+            if (poly_edge_near(&edges[ie], &v, chord2[o], sindr[o]))
                 elist[my_off + my_cnt++] = ie;
         }
         esize = my_off + my_cnt;
@@ -1803,8 +2130,39 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
 cleanup:
     if (vv != NULL) free(vv);
     if (edges != NULL) free(edges);
+    if (zranges != NULL) free(zranges);
     if (elist != NULL) free(elist);
     if (stk.data != NULL) free(stk.data);
+    if (start != NULL) i64stack_delete(start);
+}
+
+/* Maximum distance (chord length) from the first vertex to the others. */
+static double polygon_extent(const vec3arr *vv) {
+    double extent2 = 0.0;
+    for (size_t i = 1; i < vv->size; i++) {
+        vec3 d;
+        vec3_subtract(&vv->data[i], &vv->data[0], &d);
+        double d2 = vec3_dotprod(&d, &d);
+        if (d2 > extent2) extent2 = d2;
+    }
+    return sqrt(extent2);
+}
+
+/*
+ * Is the polygon too small for the calculations with ring ordering?  The position of an edge
+ * which is nearly parallel to the rings has an error of ~1e-16 / extent.
+ */
+bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex) {
+    if (hpx->order < 0 || vertex->size < 3) return false;
+    double extent2 = 0.0;
+    double z0 = cos(vertex->data[0].theta), sth0 = sin(vertex->data[0].theta);
+    for (size_t i = 1; i < vertex->size; i++) {
+        const pointing *p = &vertex->data[i];
+        double d2 =
+            chord2_zsphi(cos(p->theta), sin(p->theta), p->phi, z0, sth0, vertex->data[0].phi);
+        if (d2 > extent2) extent2 = d2;
+    }
+    return sqrt(extent2) * max_pixrad(hpx) < 3e-14;
 }
 
 void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset *pixset,
@@ -1835,7 +2193,7 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
     int flip = 0;
     const char *nonconvex_reason = NULL;
     for (size_t i = 0; i < nv; i++) {
-        vec3_crossprod(&vv->data[i], &vv->data[(i + 1) % nv], &normal->data[i]);
+        vec3_crossprod_near(&vv->data[i], &vv->data[(i + 1) % nv], &normal->data[i]);
         vec3_normalize(&normal->data[i]);
         double hnd = vec3_dotprod(&normal->data[i], &vv->data[(i + 2) % nv]);
         if (fabs(hnd) < 1e-10) {
@@ -1851,6 +2209,20 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
         normal->data[i].x *= flip;
         normal->data[i].y *= flip;
         normal->data[i].z *= flip;
+    }
+    if (nonconvex_reason == NULL) {
+        // Every corner turns the same way, but the edges may still cross if the polygon
+        // winds around more than once (e.g. a pentagram).  It winds only once if the
+        // vertices go around vertex 0 in order, all on the inner side of edge 0.
+        // The edges that include vertex 0, and the vertices of edge 0, are skipped because
+        // these are zero other than for rounding errors.
+        for (size_t i = 1; i < nv - 1; i++) {
+            if (vec3_dotprod(&normal->data[i], &vv->data[0]) < 0.0 ||
+                vec3_dotprod(&normal->data[0], &vv->data[i + 1]) < 0.0) {
+                nonconvex_reason = "Polygon is not convex.";
+                break;
+            }
+        }
     }
     if (nonconvex_reason != NULL) {
         if (hpx->scheme == RING) {
@@ -1870,13 +2242,61 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
         *status = 0;
         goto cleanup;
     }
-    for (size_t i = 0; i < ncirc; i++) rad[i] = HPG_HALFPI;
+    for (size_t i = 0; i < nv; i++) rad[i] = HPG_HALFPI;
     if (inclusive) {
-        double cosrad;
-        find_enclosing_circle(vv, &normal->data[nv], &cosrad);
-        rad[nv] = acos(cosrad);
+        double extent = polygon_extent(vv);
+        if (extent < 1e-6) {
+            // The smallest enclosing circle cannot be computed accurately.
+            vec3 *cen = &normal->data[nv];
+            *cen = vv->data[0];
+            for (size_t i = 1; i < nv; i++) vec3_add(cen, &vv->data[i], cen);
+            vec3_normalize(cen);
+            for (size_t i = 0; i < nv; i++) {
+                vec3 d;
+                vec3_subtract(&vv->data[i], cen, &d);
+                rad[nv] = -dblmin(-rad[nv], -vec3_length(&d));
+            }
+            rad[nv] += 1e-15;
+        } else {
+            double cosrad;
+            find_enclosing_circle(vv, &normal->data[nv], &cosrad);
+            rad[nv] = acos(cosrad);
+            // Allow for the rounding of acos().
+            if (rad[nv] < SMALL_RADIUS) rad[nv] += 4e-16 / rad[nv];
+        }
     }
-    query_multidisc(hpx, normal, rad, fact, pixset, status, err);
+
+    // Limit the colatitude range.  Each edge is within half of its length from its midpoint,
+    // and the polygon extends to a pole if that is on the inner side of all of the edges.
+    double theta_lo = HPG_PI, theta_hi = 0.0;
+    bool north = true, south = true;
+    for (size_t i = 0; i < nv; i++) {
+        vec3 mid;
+        pointing pmid;
+        vec3_add(&vv->data[i], &vv->data[(i + 1) % nv], &mid);
+        pointing_from_vec3(&mid, &pmid);
+        double half = 0.5 * vec3_angle(&vv->data[i], &vv->data[(i + 1) % nv]) + 1e-15;
+        theta_lo = dblmin(theta_lo, pmid.theta - half);
+        theta_hi = -dblmin(-theta_hi, -(pmid.theta + half));
+        if (normal->data[i].z < -1e-14) north = false;
+        if (normal->data[i].z > 1e-14) south = false;
+    }
+    if (north) theta_lo = 0.0;
+    if (south) theta_hi = HPG_PI;
+
+    // The polygon is within a circle that includes all of the vertices; for inclusive queries
+    // the enclosing circle is one of the limits.
+    vec3 bound_cen;
+    double bound_radius;
+    if (inclusive) {
+        bound_cen = normal->data[nv];
+        bound_radius = rad[nv];
+    } else {
+        bounding_cap(vv->data, nv, &bound_cen, &bound_radius);
+    }
+
+    query_multidisc(hpx, normal, rad, theta_lo, theta_hi, &bound_cen, bound_radius, fact,
+                    pixset, status, err);
 
 cleanup:
     if (vv != NULL) vec3arr_delete(vv);
@@ -1926,20 +2346,20 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
 
     double cos_alpha = cos(alpha);
     double sin_alpha = sin(alpha);
-    double gamma2 = semi_major * semi_major - semi_minor * semi_minor;
-    double gamma, sin_gamma, cos_gamma;
-    // On some systems subtracting off two very small numbers can
-    // have floating point errors leading to gamma**2 values that are
-    // ever so slightly negative, leading to errors in sqrt.
-    if (gamma2 < HPG_EPSILON) {
-        gamma = 0.0;
-        sin_gamma = 0.0;
-        cos_gamma = 1.0;
+    // The distance gamma from the center to each focus is given by
+    //   cos(gamma) = cos(semi_major) / cos(semi_minor)
+    // which is written here with half-angles to be accurate for small ellipses.
+    // There is no such ellipse with semi_major >= pi/2, and so the flat approximation
+    // is used there.
+    double gamma;
+    if (semi_major < HPG_HALFPI) {
+        gamma = 2.0 * asin(sqrt(sin(0.5 * (semi_major + semi_minor)) *
+                                sin(0.5 * (semi_major - semi_minor)) / cos(semi_minor)));
     } else {
-        gamma = sqrt(gamma2);
-        sin_gamma = sin(gamma);
-        cos_gamma = cos(gamma);
+        gamma = sqrt((semi_major - semi_minor) * (semi_major + semi_minor));
     }
+    double sin_gamma = sin(gamma);
+    double cos_gamma = cos(gamma);
     double cos_phi = cos(ptg_phi);
     double cos_theta = cos(ptg_theta);
     double sin_phi = sin(ptg_phi);
@@ -1973,23 +2393,30 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
     // Statically define the array of bases because it's not large.
     struct healpix_info base[MAX_ORDER + 1];
 
+    bool small = (semi_major < SMALL_RADIUS);
+    double f1sth = sin(f1ptg.theta), f2sth = sin(f2ptg.theta);
+
     double dr[MAX_ORDER + 1];
     double dmdr[MAX_ORDER + 1];
     double dpdr[MAX_ORDER + 1];
-    for (int o = 0; o <= omax; o++) {
+    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+    if (!*status) goto cleanup;
+    pointing ptg = {ptg_theta, ptg_phi};
+    vec3 cen;
+    vec3_from_pointing(&ptg, &cen);
+    double extent = semi_major;
+    if (inclusive) {
+        healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+        extent += max_pixrad(&hpxmax);
+    }
+    int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
+    if (!*status) goto cleanup;
+
+    for (int o = ostart; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         dr[o] = max_pixrad(&base[o]);  // safety distance
         dmdr[o] = 2 * semi_major - 2 * dr[o];
         dpdr[o] = 2 * semi_major + 2 * dr[o];
-    }
-
-    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-    if (!*status) goto cleanup;
-    for (int i = 0; i < 12; i++) {
-        i64stack_push(stk, (int64_t)(11 - i), status, err);
-        if (!*status) goto cleanup;
-        i64stack_push(stk, 0, status, err);
-        if (!*status) goto cleanup;
     }
 
     int stacktop = 0;  // a place to save a stack position
@@ -2000,10 +2427,19 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
         if (!*status) goto cleanup;
         int o = (int)temp;
 
-        double pix_z, pix_phi;
-        pix2zphi(&base[o], pix, &pix_z, &pix_phi);
-        double d = acos(cosdist_zphi(f1vec.z, f1ptg.phi, pix_z, pix_phi)) +
-                   acos(cosdist_zphi(f2vec.z, f2ptg.phi, pix_z, pix_phi));
+        double pix_z, pix_phi, d;
+        if (small) {
+            double pix_sth;
+            pix2zsphi(&base[o], pix, &pix_z, &pix_sth, &pix_phi);
+            double c1 = chord2_zsphi(f1vec.z, f1sth, f1ptg.phi, pix_z, pix_sth, pix_phi);
+            double c2 = chord2_zsphi(f2vec.z, f2sth, f2ptg.phi, pix_z, pix_sth, pix_phi);
+            d = 2.0 * asin(dblmin(0.5 * sqrt(c1), 1.0)) +
+                2.0 * asin(dblmin(0.5 * sqrt(c2), 1.0));
+        } else {
+            pix2zphi(&base[o], pix, &pix_z, &pix_phi);
+            d = acos(cosdist_zphi(f1vec.z, f1ptg.phi, pix_z, pix_phi)) +
+                acos(cosdist_zphi(f2vec.z, f2ptg.phi, pix_z, pix_phi));
+        }
         if (d <= dpdr[o]) {
             int zone = (d >= 2 * semi_major) ? 1 : ((d > dmdr[o]) ? 2 : 3);
             check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive, &stacktop,
@@ -2017,8 +2453,8 @@ cleanup:
 
 void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, double ptg_theta1,
                    const double n0[3], const double n1[3], const double m[3], bool lune_union,
-                   bool full_lon, int fact, struct i64rangeset *pixset, int *status,
-                   char *err) {
+                   bool full_lon, double half_width, int fact, struct i64rangeset *pixset,
+                   int *status, char *err) {
     if (hpx->scheme == RING) {
         snprintf(err, ERR_SIZE, "query_box only supports nest ordering.");
         *status = 0;
@@ -2053,19 +2489,40 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     struct healpix_info base[MAX_ORDER + 1];
     double dr[MAX_ORDER + 1];
     double sdr[MAX_ORDER + 1];
-    for (int o = 0; o <= omax; o++) {
+    // Limits on the cosine of the colatitude for which a pixel is certainly outside or
+    // inside the colatitude range.  These have a margin for rounding, and the exact
+    // (and slower) test is only necessary for pixels between these limits.
+    const double margin = 1e-14;
+    double cos_out0[MAX_ORDER + 1], cos_out1[MAX_ORDER + 1];
+    double cos_in0[MAX_ORDER + 1], cos_in1[MAX_ORDER + 1];
+    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
+    if (!*status) goto cleanup;
+    // The center of the box, and an upper limit on the distance to anywhere in it, by moving
+    // along the central parallel and then along a meridian.
+    double thetam = 0.5 * (ptg_theta0 + ptg_theta1);
+    double sm = sin(thetam), cm = cos(thetam);
+    vec3 cen = {sm * m[0] + cm * p[0], sm * m[1] + cm * p[1], sm * m[2] + cm * p[2]};
+    double extent =
+        (full_lon || lune_union) ? HPG_PI : 0.5 * (ptg_theta1 - ptg_theta0) + sm * half_width;
+    if (inclusive) {
+        healpix_info hpxmax = healpix_info_from_order(omax, NEST);
+        extent += 4.0 * max_pixrad(&hpxmax);
+    }
+    int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
+    if (!*status) goto cleanup;
+
+    for (int o = ostart; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         dr[o] = max_pixrad(&base[o]);  // safety distance
         sdr[o] = sin(dr[o]);           // dr[o] < pi/2 always
-    }
 
-    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-    if (!*status) goto cleanup;
-    for (int i = 0; i < 12; i++) {
-        i64stack_push(stk, (int64_t)(11 - i), status, err);
-        if (!*status) goto cleanup;
-        i64stack_push(stk, 0, status, err);
-        if (!*status) goto cleanup;
+        double lo = ptg_theta0 - dr[o], hi = ptg_theta1 + dr[o];
+        cos_out0[o] = (lo > 0.0) ? cos(lo) + margin : 2.0;
+        cos_out1[o] = (hi < HPG_PI) ? cos(hi) - margin : -2.0;
+        lo = ptg_theta0 + dr[o];
+        hi = ptg_theta1 - dr[o];
+        cos_in0[o] = (lo < hi) ? cos(lo) - margin : -2.0;
+        cos_in1[o] = (lo < hi) ? cos(hi) + margin : 2.0;
     }
 
     int stacktop = 0;  // a place to save a stack position
@@ -2086,27 +2543,32 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
         vec3 pv = pix2vec(&base[o], pix);
         double v[3] = {pv.x, pv.y, pv.z};
 
-        /* Colatitude relative to the box pole p. */
-        double cx = p[1] * v[2] - p[2] * v[1];
-        double cy = p[2] * v[0] - p[0] * v[2];
-        double cz = p[0] * v[1] - p[1] * v[0];
-        double pix_theta =
-            atan2(sqrt(cx * cx + cy * cy + cz * cz), p[0] * v[0] + p[1] * v[1] + p[2] * v[2]);
-
         int zone_theta = 0, zone_phi = 0;
 
-        /* Check in the colatitude (theta) direction */
-        /* Note that the Box shape is inclusive of boundaries. */
-        double tmdr = pix_theta - dr[o], tpdr = pix_theta + dr[o];
-        if (tpdr >= (ptg_theta0 - HPG_EPSILON) && tmdr <= (ptg_theta1 + HPG_EPSILON)) {
-            // Check if completely inside
-            if (tmdr >= (ptg_theta0 - HPG_EPSILON) && tpdr <= (ptg_theta1 + HPG_EPSILON)) {
-                zone_theta = 3;
-            } else if (pix_theta >= (ptg_theta0 - HPG_EPSILON) &&
-                       pix_theta <= (ptg_theta1 + HPG_EPSILON)) {
-                zone_theta = 2;
-            } else {
-                zone_theta = 1;
+        double cos_theta = p[0] * v[0] + p[1] * v[1] + p[2] * v[2];
+        if (cos_theta > cos_out0[o] || cos_theta < cos_out1[o]) continue;
+        if (cos_theta < cos_in0[o] && cos_theta > cos_in1[o]) {
+            zone_theta = 3;
+        } else {
+            /* Colatitude relative to the box pole p. */
+            double cx = p[1] * v[2] - p[2] * v[1];
+            double cy = p[2] * v[0] - p[0] * v[2];
+            double cz = p[0] * v[1] - p[1] * v[0];
+            double pix_theta = atan2(sqrt(cx * cx + cy * cy + cz * cz), cos_theta);
+
+            /* Check in the colatitude (theta) direction */
+            /* Note that the Box shape is inclusive of boundaries. */
+            double tmdr = pix_theta - dr[o], tpdr = pix_theta + dr[o];
+            if (tpdr >= (ptg_theta0 - HPG_EPSILON) && tmdr <= (ptg_theta1 + HPG_EPSILON)) {
+                // Check if completely inside
+                if (tmdr >= (ptg_theta0 - HPG_EPSILON) && tpdr <= (ptg_theta1 + HPG_EPSILON)) {
+                    zone_theta = 3;
+                } else if (pix_theta >= (ptg_theta0 - HPG_EPSILON) &&
+                           pix_theta <= (ptg_theta1 + HPG_EPSILON)) {
+                    zone_theta = 2;
+                } else {
+                    zone_theta = 1;
+                }
             }
         }
 
@@ -2182,8 +2644,7 @@ void get_ring_info2(healpix_info *hpx, int64_t ring, int64_t *startpix, int64_t 
 
 void get_interpol(healpix_info *hpx, double ptg_theta, double ptg_phi, int64_t *pixels,
                   double *weights) {
-    double z = cos(ptg_theta);
-    int64_t ir1 = ring_above(hpx, z);
+    int64_t ir1 = ring_above_theta(hpx, ptg_theta);
     int64_t ir2 = ir1 + 1;
 
     double theta1, theta2, w1, tmp, dphi;
@@ -2200,6 +2661,8 @@ void get_interpol(healpix_info *hpx, double ptg_theta, double ptg_phi, int64_t *
         i2 = i1 + 1;
         if (i1 < 0) {
             i1 += nr;
+        } else if (i1 >= nr) {  // phi == 2*pi
+            i1 -= nr;
         }
         if (i2 >= nr) {
             i2 -= nr;
@@ -2218,6 +2681,8 @@ void get_interpol(healpix_info *hpx, double ptg_theta, double ptg_phi, int64_t *
         i2 = i1 + 1;
         if (i1 < 0) {
             i1 += nr;
+        } else if (i1 >= nr) {  // phi == 2*pi
+            i1 -= nr;
         }
         if (i2 >= nr) {
             i2 -= nr;

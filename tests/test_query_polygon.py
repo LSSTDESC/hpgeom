@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import warnings
 
 try:
     import healpy as hp
@@ -584,3 +585,98 @@ def test_query_polygon_nonconvex_frames():
 
     pixels_same = hpgeom.query_polygon(512, lon_v, lat_v, query_frame="g", pixel_frame="g")
     np.testing.assert_array_equal(pixels_same, hpgeom.query_polygon(512, lon_v, lat_v))
+
+
+@pytest.mark.parametrize("nest", [True, False])
+@pytest.mark.parametrize("roll", [0, 1, 2, 3, 4])
+def test_query_polygon_pentagram(nest, roll):
+    """A pentagram turns the same way at every corner, but is not simple."""
+    angle = np.deg2rad(90.0 + 144.0*np.roll(np.arange(5), roll))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        with pytest.raises(RuntimeError, match="Polygon is not simple"):
+            hpgeom.query_polygon(256, 10.0*np.cos(angle), 10.0*np.sin(angle), nest=nest)
+
+
+@pytest.mark.parametrize("size", [1e-3, 1.0, 60.0])
+@pytest.mark.parametrize("nvert", [3, 5, 100, 1000])
+def test_query_polygon_convex_native_ring(size, nvert):
+    """Convex polygons must still be recognized, and use native ring ordering."""
+    angle = np.linspace(0.0, 2*np.pi, nvert, endpoint=False)
+    x, y = np.tan(np.deg2rad(size))*np.array([np.cos(angle), np.sin(angle)])
+    vec = np.stack((np.ones(nvert), x, y), axis=1)
+    lon, lat = hpgeom.vector_to_angle(vec)
+    # nside is not a power of 2, so this would raise if not convex.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        hpgeom.query_polygon(100, lon, lat, nest=False)
+
+
+def test_query_polygon_nonconvex_ring_nside():
+    """Non-convex polygons need nside to be a power of 2, even for ring ordering."""
+    lon = np.array([0.0, 20.0, 20.0, 10.0, 0.0])
+    lat = np.array([0.0, 0.0, 20.0, 5.0, 20.0])
+
+    with pytest.warns(ResourceWarning, match="Non-convex polygon"):
+        assert hpgeom.query_polygon(128, lon, lat, nest=False).size > 1000
+
+    with pytest.raises(RuntimeError, match="only supported if nside is a power of 2"):
+        hpgeom.query_polygon(100, lon, lat, nest=False)
+
+
+@pytest.mark.parametrize("order", [20, 26, 27, 28, 29])
+def test_query_polygon_nonconvex_inclusive_vertices(order):
+    """Pixels containing the vertices overlap the polygon, including for the smallest pixels."""
+    nside = 2**order
+    rng = np.random.default_rng(1234)
+    size = 15*hpgeom.max_pixel_radius(nside)
+
+    for _ in range(50):
+        lon0, lat0 = rng.uniform(0.0, 360.0), rng.uniform(-60.0, 60.0)
+        lon = lon0 + size*np.array([0.0, 2.0, 2.0, 1.0, 0.0])/np.cos(np.deg2rad(lat0))
+        lat = lat0 + size*np.array([0.0, 0.0, 2.0, 0.5, 2.0])
+        pixels = hpgeom.query_polygon(nside, lon, lat, inclusive=True, fact=1)
+        assert np.all(np.isin(hpgeom.angle_to_pixel(nside, lon, lat), pixels))
+
+
+@pytest.mark.parametrize("lonlat", [(20.0, 30.0), (0.0, 0.0), (0.0, 90.0), (0.0, -90.0)])
+@pytest.mark.parametrize("swap", [(10, 12), (0, 150), (100, 299), (298, 0)])
+def test_query_polygon_many_vertices_crossing(lonlat, swap):
+    """Crossing edges are found anywhere in polygons with many vertices."""
+    nvert = 300
+    angle = np.linspace(0.0, 2*np.pi, nvert, endpoint=False)
+    radius = np.where(np.arange(nvert) % 2 == 0, 0.2, 0.19)
+
+    cen = hpgeom.angle_to_vector(*lonlat)
+    e1 = np.cross(cen, [0.36, 0.48, 0.8])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(cen, e1)
+    vertices = cen + (radius*np.cos(angle))[:, None]*e1 + (radius*np.sin(angle))[:, None]*e2
+    vertices /= np.linalg.norm(vertices, axis=1)[:, None]
+
+    assert hpgeom.query_polygon_vec(256, vertices).size > 0
+
+    vertices[[swap[0], swap[1]]] = vertices[[swap[1], swap[0]]]
+    with pytest.raises(RuntimeError, match="Polygon is not simple"):
+        hpgeom.query_polygon_vec(256, vertices)
+
+
+@pytest.mark.parametrize("size", [3.0, 0.1, 0.01, 0.001])
+def test_query_polygon_small_convex_ring(size):
+    """Small convex polygons should not be mistaken for non-convex polygons."""
+    rng = np.random.default_rng(12345)
+    for _ in range(100):
+        nvert = rng.integers(3, 7)
+        angle = np.linspace(0.0, 2*np.pi, nvert, endpoint=False) + rng.uniform(0.0, 2*np.pi)
+        lat_cen = rng.uniform(-60.0, 60.0)
+        lon = rng.uniform(20.0, 340.0) + size*np.cos(angle)/np.cos(np.deg2rad(lat_cen))
+        lat = lat_cen + size*np.sin(angle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            hpgeom.query_polygon(1000, lon, lat, nest=False)
+            pixels_ring = hpgeom.query_polygon(4096, lon, lat, nest=False)
+        pixels_nest = hpgeom.query_polygon(4096, lon, lat)
+        np.testing.assert_array_equal(
+            pixels_ring, np.sort(hpgeom.nest_to_ring(4096, pixels_nest))
+        )

@@ -124,3 +124,36 @@ def test_upgrade_pixels_bad_input():
 
     with pytest.raises(ValueError, match="Input pixels/ranges out of range"):
         hpgeom.upgrade_pixels(32, [0, 1_000_000], 64)
+
+
+@pytest.mark.parametrize("nest", [True, False])
+def test_upgrade_last_pixel(nest):
+    """Test upgrading the last pixel, and the full sky."""
+    npixel = hpgeom.nside_to_npixel(32)
+    npixel_upgrade = hpgeom.nside_to_npixel(64)
+
+    pixels = hpgeom.upgrade_pixels(32, np.array([npixel - 1]), 64, nest=nest)
+    if not nest:
+        pixels = np.sort(hpgeom.ring_to_nest(64, pixels))
+        last = hpgeom.ring_to_nest(32, npixel - 1)
+        np.testing.assert_array_equal(pixels, 4*last + np.arange(4))
+    else:
+        np.testing.assert_array_equal(pixels, npixel_upgrade - 4 + np.arange(4))
+
+    pixels = hpgeom.upgrade_pixels(32, np.arange(npixel), 64, nest=nest)
+    np.testing.assert_array_equal(np.sort(pixels), np.arange(npixel_upgrade))
+
+    with pytest.raises(ValueError, match="Input pixels/ranges out of range"):
+        hpgeom.upgrade_pixels(32, np.array([npixel]), 64)
+
+    ranges = hpgeom.upgrade_pixel_ranges(32, np.array([[0, npixel]]), 64)
+    np.testing.assert_array_equal(ranges, [[0, npixel_upgrade]])
+
+
+@pytest.mark.parametrize("nest", [True, False])
+def test_upgrade_pixels_empty(nest):
+    """Test upgrading empty inputs."""
+    assert hpgeom.upgrade_pixels(32, np.zeros(0, dtype=np.int64), 64, nest=nest).size == 0
+
+    ranges = hpgeom.upgrade_pixel_ranges(32, np.zeros((0, 2), dtype=np.int64), 64)
+    assert ranges.shape == (0, 2)

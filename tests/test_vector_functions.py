@@ -61,6 +61,26 @@ def test_vector_to_angle():
     np.testing.assert_array_almost_equal(phi_hpgeom, phi_healpy)
 
 
+def test_vector_to_angle_float32():
+    """Test that angles from 32-bit vectors are not rounded to be out of range."""
+    vec = np.array([[1.0, -1e-9, 0.0], [0.0, 0.0, -1.0], [-1.0, -1e-9, 0.0]], dtype=np.float32)
+
+    theta, phi = hpgeom.vector_to_angle(vec, lonlat=False)
+    theta64, phi64 = hpgeom.vector_to_angle(vec.astype(np.float64), lonlat=False)
+
+    np.testing.assert_array_equal(theta, theta64)
+    np.testing.assert_array_equal(phi, phi64)
+    assert np.all((theta >= 0.0) & (theta <= np.pi))
+    assert np.all((phi >= 0.0) & (phi <= 2.*np.pi))
+
+    pixels = hpgeom.query_circle_vec(64, vec[0], 0.1)
+    np.testing.assert_array_equal(pixels, hpgeom.query_circle_vec(64, vec[0].astype(np.float64), 0.1))
+
+    vertices = np.array([[1.0, -1e-9, 0.0], [1.0, 0.1, 0.1], [1.0, 0.0, 0.2]], dtype=np.float32)
+    pixels = hpgeom.query_polygon_vec(64, vertices)
+    np.testing.assert_array_equal(pixels, hpgeom.query_polygon_vec(64, vertices.astype(np.float64)))
+
+
 def test_angle_to_vector_badinput():
     """Test angle_to_vector."""
 

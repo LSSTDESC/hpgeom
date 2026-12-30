@@ -144,22 +144,6 @@ int64_t i64stack_pop(i64stack *stack, int *status, char *err) {
     return retval;
 }
 
-void i64stack_pop_pair(i64stack *stack, int64_t *first, int64_t *second, int *status,
-                       char *err) {
-    *status = 1;
-
-    if (stack->size < 2) {
-        snprintf(err, ERR_SIZE, "Cannot pop pair from stack with <2 elements.");
-        *status = 0;
-        return;
-    }
-
-    *first = stack->data[stack->size - 2];
-    *second = stack->data[stack->size - 1];
-
-    i64stack_resize(stack, stack->size - 2, status, err);
-}
-
 void i64stack_clear(struct i64stack *stack) {
     stack->size = 0;
     stack->allocated_size = 0;
@@ -177,37 +161,33 @@ struct i64stack *i64stack_delete(struct i64stack *stack) {
     return NULL;
 }
 
-void i64stack_push(struct i64stack *stack, int64_t val, int *status, char *err) {
+void i64stack_grow(struct i64stack *stack, int *status, char *err) {
+    // reallocate to larger storage for i64stack_push()
     *status = 1;
-    // see if we have already filled the available data vector
-    // if so, reallocate to larger storage
-    if (stack->size == stack->allocated_size) {
-        size_t newsize;
-        if (stack->allocated_size == 0) {
-            newsize = stack->push_initsize;
-        } else {
-            // currenly we always use the multiplier reallocation  method.
-            if (stack->push_realloc_style != STACK_PUSH_REALLOC_MULT) {
-                *status = 0;
-                snprintf(err, ERR_SIZE,
-                         "Currently only support push realloc style "
-                         "STACK_PUSH_REALLOC_MULT");
-                return;
-            }
-            // this will "floor" the size
-            newsize = (size_t)(stack->allocated_size * stack->realloc_multval);
-            // we want ceiling
-            newsize++;
-        }
-
-        i64stack_realloc(stack, newsize, status, err);
-        if (!*status) {
+    size_t newsize;
+    if (stack->allocated_size == 0) {
+        newsize = stack->push_initsize;
+    } else {
+        // currenly we always use the multiplier reallocation  method.
+        if (stack->push_realloc_style != STACK_PUSH_REALLOC_MULT) {
+            *status = 0;
+            snprintf(err, ERR_SIZE,
+                     "Currently only support push realloc style "
+                     "STACK_PUSH_REALLOC_MULT");
             return;
         }
+        // this will "floor" the size
+        newsize = (size_t)(stack->allocated_size * stack->realloc_multval);
+        // we want ceiling
+        newsize++;
     }
 
-    stack->size++;
-    stack->data[stack->size - 1] = val;
+    i64stack_realloc(stack, newsize, status, err);
+}
+
+void i64stack_pop_pair_error(int *status, char *err) {
+    snprintf(err, ERR_SIZE, "Cannot pop pair from stack with <2 elements.");
+    *status = 0;
 }
 
 struct i64rangeset *i64rangeset_new(int *status, char *err) {
@@ -226,32 +206,6 @@ struct i64rangeset *i64rangeset_new(int *status, char *err) {
     }
 
     return rangeset;
-}
-
-void i64rangeset_append(struct i64rangeset *rangeset, int64_t v1, int64_t v2, int *status,
-                        char *err) {
-    *status = 1;
-
-    if (v2 <= v1) {
-        return;
-    }
-
-    if ((rangeset->stack->size > 0) &&
-        (v1 <= rangeset->stack->data[rangeset->stack->size - 1])) {
-        if (v2 > rangeset->stack->data[rangeset->stack->size - 1]) {
-            rangeset->stack->data[rangeset->stack->size - 1] = v2;
-        }
-    } else {
-        i64stack_push(rangeset->stack, v1, status, err);
-        if (!*status) return;
-        i64stack_push(rangeset->stack, v2, status, err);
-        if (!*status) return;
-    }
-}
-
-void i64rangeset_append_single(struct i64rangeset *rangeset, int64_t v1, int *status,
-                               char *err) {
-    i64rangeset_append(rangeset, v1, v1 + 1, status, err);
 }
 
 static ptrdiff_t iiv(i64rangeset *rangeset, int64_t val) {

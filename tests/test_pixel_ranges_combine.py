@@ -141,3 +141,19 @@ def test_pixel_ranges_intersection_empty():
     ranges = hpgeom.pixel_ranges_intersection([])
 
     np.testing.assert_array_equal(ranges, np.empty((0, 2), dtype=np.int64))
+
+
+def test_pixel_ranges_mixed_types():
+    """Test combining ranges with different integer types and large values."""
+    # These are not exact in double precision.
+    offset = 2**60 + 1
+    ranges1 = np.array([[offset, offset + 5]], dtype=np.uint64)
+    ranges2 = np.array([[offset + 2, offset + 8]], dtype=np.int64)
+
+    union = hpgeom.pixel_ranges_union([ranges1, ranges2])
+    assert union.dtype == np.int64
+    np.testing.assert_array_equal(union, [[offset, offset + 8]])
+
+    intersection = hpgeom.pixel_ranges_intersection([ranges1, ranges2])
+    assert intersection.dtype == np.int64
+    np.testing.assert_array_equal(intersection, [[offset + 2, offset + 5]])

@@ -98,3 +98,28 @@ def test_ring_to_nest_bad_nside(n_threads):
 
     with pytest.raises(ValueError, match=r"nside .* must be power of 2"):
         hpgeom.ring_to_nest(1020, np.full(20_000, 100), n_threads=n_threads)
+
+
+@pytest.mark.parametrize("nside", [2**25, 2**26, 2**27, 2**28, 2**29])
+def test_ring_pixels_ring_edges(nside):
+    """Test the first and last pixels of polar-cap rings for large nside."""
+    rng = np.random.default_rng(12345)
+    ring = np.unique(rng.integers(1, nside, 10_000))
+
+    first = 2*ring*(ring - 1)
+    last = 2*ring*(ring + 1) - 1
+
+    # The rings have 4*ring pixels, starting half a pixel from phi=0.
+    phi_first = 0.25*np.pi/ring
+    phi_last = 2*np.pi - phi_first
+
+    npixel = hpgeom.nside_to_npixel(nside)
+
+    for pixels, phi in [(first, phi_first), (last, phi_last),
+                        (npixel - 1 - last, phi_first), (npixel - 1 - first, phi_last)]:
+        np.testing.assert_array_equal(
+            hpgeom.nest_to_ring(nside, hpgeom.ring_to_nest(nside, pixels)),
+            pixels,
+        )
+        _, phi_pix = hpgeom.pixel_to_angle(nside, pixels, nest=False, lonlat=False)
+        np.testing.assert_allclose(phi_pix, phi, rtol=1e-14)

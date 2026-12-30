@@ -257,14 +257,6 @@ def test_query_circle_badinputs():
         # theta out of range
         hpgeom.query_circle(2048, np.pi + 0.1, 0.0, 0.1, lonlat=False)
 
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.query_circle(2048, 0.0, -0.1, 0.1, lonlat=False)
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        # phi out of range
-        hpgeom.query_circle(2048, 0.0, 2*np.pi + 0.1, 0.1, lonlat=False)
-
     with pytest.raises(ValueError, match=r"Radius must be positive"):
         # Radius out of range
         hpgeom.query_circle(2048, 0.0, 0.0, 0.0)
@@ -288,3 +280,117 @@ def test_query_circle_badinputs():
     with pytest.raises(TypeError, match=r"integer"):
         # Illegal fact (must be integer)
         hpgeom.query_circle(2048, 0.0, 0.0, 1.0, inclusive=True, nest=False, fact=3.5)
+
+
+@pytest.mark.parametrize("lonlat", [(0.0, 0.0),
+                                    (90.0, 0.0),
+                                    (45.0, np.rad2deg(np.arcsin(2./3.))),
+                                    (10.0, 3.0)])
+@pytest.mark.parametrize("radius", [100.0, 140.0, 150.0, 170.0, 179.0])
+@pytest.mark.parametrize("nest", [True, False])
+def test_query_circle_large(lonlat, radius, nest):
+    """Test large circles, including those centered opposite to a low-order pixel center."""
+    nside = 64
+    lon, lat = lonlat
+
+    pixels = np.arange(hpgeom.nside_to_npixel(nside))
+    vec = np.stack(hpgeom.pixel_to_vector(nside, pixels, nest=nest), axis=1)
+    cen = hpgeom.angle_to_vector(lon, lat)
+    dist = np.arctan2(np.linalg.norm(np.cross(vec, cen), axis=1), vec @ cen)
+    inside = pixels[dist <= np.deg2rad(radius)]
+
+    np.testing.assert_array_equal(hpgeom.query_circle(nside, lon, lat, radius, nest=nest), inside)
+
+    pixels_inclusive = hpgeom.query_circle(nside, lon, lat, radius, nest=nest, inclusive=True)
+    assert np.all(np.isin(inside, pixels_inclusive))
+
+
+def test_query_circle_inclusive_ring_opposite():
+    """Test for the pixel directly opposite to the circle center (healpy issue 968)."""
+    pixels = hpgeom.query_circle(
+        4, np.deg2rad(174.0), np.deg2rad(45.0), np.deg2rad(9.9),
+        inclusive=True, fact=4, nest=False, lonlat=False,
+    )
+    assert 190 in pixels
+
+
+@pytest.mark.parametrize("nside", [4, 16, 64, 2**14, 2**20])
+@pytest.mark.parametrize("south", [True, False])
+def test_query_circle_inclusive_ring_near_pole(nside, south):
+    """Test that inclusive circles near the poles are not missing any pixels."""
+    rng = np.random.RandomState(12345)
+
+    for lon in np.arange(0.0, 360.0, 45.0):
+        for _ in range(10):
+            # These sizes are in units of the approximate pixel size.
+            theta = min(rng.uniform(0.2, 8.0)/nside, 0.3)
+            radius = min(rng.uniform(0.5, 15.0)/nside, 0.5)
+            if south:
+                theta = np.pi - theta
+
+            # All of the pixels with a sub-pixel center in the circle must be included.
+            sub_pixels = hpgeom.query_circle(
+                nside*16, theta, np.deg2rad(lon), radius, nest=True, lonlat=False,
+            )
+            overlap = hpgeom.nest_to_ring(nside, np.unique(sub_pixels//16**2))
+
+            pixels = hpgeom.query_circle(
+                nside, theta, np.deg2rad(lon), radius,
+                inclusive=True, fact=4, nest=False, lonlat=False,
+            )
+            assert np.all(np.isin(overlap, pixels))
+
+
+@pytest.mark.parametrize("nside", [100, 2**10])
+def test_query_circle_inclusive_ring_edge(nside):
+    """Test inclusive circles that end close to the center of a ring of pixels.
+
+    The rings which are just outside of the circle must be skipped, without losing any of
+    the pixels that overlap with the circle.
+    """
+    rng = np.random.RandomState(12345)
+    fact = 4
+
+    # The distance from a ring to the edge of the circle, such that the ring is just
+    # inside/outside of the largest possible distance of an overlapping pixel.
+    max_pixrad = hpgeom.max_pixel_radius(nside, degrees=False)
+    for offset in [-1e-3, -1e-6, 1e-6, 1e-3]:
+        for _ in range(10):
+            pixel = rng.randint(hpgeom.nside_to_npixel(nside))
+            theta_ring, _ = hpgeom.pixel_to_angle(nside, pixel, nest=False, lonlat=False)
+            radius = rng.uniform(2.0, 30.0)/nside
+            sign = 1 if theta_ring < np.pi/2. else -1
+            theta = theta_ring + sign*(radius + max_pixrad*(1.0 + offset))
+            phi = rng.uniform(0.0, 2.*np.pi)
+
+            # All of the pixels with a sub-pixel center in the circle must be included.
+            sub_pixels = hpgeom.query_circle(
+                nside*fact, theta, phi, radius, nest=False, lonlat=False,
+            )
+            sub_theta, sub_phi = hpgeom.pixel_to_angle(
+                nside*fact, sub_pixels, nest=False, lonlat=False,
+            )
+            overlap = np.unique(
+                hpgeom.angle_to_pixel(nside, sub_theta, sub_phi, nest=False, lonlat=False)
+            )
+
+            pixels = hpgeom.query_circle(
+                nside, theta, phi, radius, inclusive=True, fact=fact, nest=False, lonlat=False,
+            )
+            assert np.all(np.isin(overlap, pixels))
+
+            # And no pixels can be further away than the maximum pixel radius.
+            vec = np.stack(hpgeom.pixel_to_vector(nside, pixels, nest=False), axis=1)
+            cen = hpgeom.angle_to_vector(theta, phi, lonlat=False)
+            dist = np.arctan2(np.linalg.norm(np.cross(vec, cen), axis=1), vec @ cen)
+            assert np.all(dist < radius + max_pixrad + 1e-10)
+
+
+def test_query_circle_nan():
+    """Test that nan parameters raise."""
+    with pytest.raises(ValueError, match=r"lon = .* is not finite"):
+        hpgeom.query_circle(1024, np.nan, 0.0, 1.0)
+    with pytest.raises(ValueError, match=r"lat = .* out of range"):
+        hpgeom.query_circle(1024, 0.0, np.nan, 1.0)
+    with pytest.raises(ValueError, match=r"Radius must be positive"):
+        hpgeom.query_circle(1024, 0.0, 0.0, np.nan)

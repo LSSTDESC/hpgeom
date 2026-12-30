@@ -22,6 +22,7 @@
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 
 #include <numpy/arrayobject.h>
+#include <float.h>
 #include <stdio.h>
 
 #include "thread_compat.h"
@@ -37,12 +38,16 @@ typedef struct {
     int lonlat;
     int nest;
     int degrees;
-    int step;
+    int64_t step;
     void *data0;
     void *data1;
     char err[ERR_SIZE];
     bool failed;
 } ThreadData;
+
+// All of the iterators below use NPY_ITER_EXTERNAL_LOOP, so that each call to iternext()
+// yields a run of elements (with the given count and strides) rather than a single one.
+// The per-element cost of iternext() is otherwise comparable to that of the computations.
 
 #define NSIDE_DOC_PAR                      \
     "nside : `int` or `np.ndarray` (N,)\n" \
@@ -52,7 +57,11 @@ typedef struct {
     "    (if lonlat=False). Longitude/latitude will be in degrees if degrees=True\n" \
     "    and in radians if degrees=False. Theta/phi are always in radians.\n"
 
-#define AB_DOC_PAR "a, b : `float` or `np.ndarray` (N,)\n" AB_DOC_DESCR
+#define AB_DOC_DESCR_WRAP \
+    AB_DOC_DESCR          \
+    "    Longitudes outside of 0 to 360 degrees (or 0 to 2*pi radians) are wrapped.\n"
+
+#define AB_DOC_PAR "a, b : `float` or `np.ndarray` (N,)\n" AB_DOC_DESCR_WRAP
 #define NEST_DOC_PAR            \
     "nest : `bool`, optional\n" \
     "    Use nest ordering scheme?\n"
@@ -111,6 +120,7 @@ static bool angle_to_pixel_iteration(NpyIter *iter, int lonlat, int nest, int de
                                      npy_intp start_idx, npy_intp end_idx, char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     double theta, phi;
     healpix_info hpx;
@@ -131,38 +141,43 @@ static bool angle_to_pixel_iteration(NpyIter *iter, int lonlat, int nest, int de
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        double *a = (double *)dataptrarray[1];
-        double *b = (double *)dataptrarray[2];
-        int64_t *outpix = (int64_t *)dataptrarray[3];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
-                return false;
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            double *a = (double *)(dataptrarray[1] + j * strides[1]);
+            double *b = (double *)(dataptrarray[2] + j * strides[2]);
+            int64_t *outpix = (int64_t *)(dataptrarray[3] + j * strides[3]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
+
+            // Convert angles
+            if (lonlat) {
+                if (!hpgeom_lonlat_to_thetaphi(*a, *b, &theta, &phi, (bool)degrees, err)) {
+                    return false;
+                }
+            } else {
+                if (!hpgeom_check_theta_phi(*a, *b, err)) {
+                    return false;
+                }
+                theta = *a;
+                phi = hpgeom_wrap_phi(*b);
+            }
+
+            *outpix = ang2pix(&hpx, theta, phi);
         }
-
-        // Convert angles
-        if (lonlat) {
-            if (!hpgeom_lonlat_to_thetaphi(*a, *b, &theta, &phi, (bool)degrees, err)) {
-                return false;
-            }
-        } else {
-            if (!hpgeom_check_theta_phi(*a, *b, err)) {
-                return false;
-            }
-            theta = *a;
-            phi = *b;
-        }
-
-        *outpix = ang2pix(&hpx, theta, phi);
-
     } while (iternext(iter));
 
     return true;
@@ -226,9 +241,10 @@ static PyObject *angle_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwarg
     op_flags[3] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[3] = PyArray_DescrFromType(NPY_INT64);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(4, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -412,6 +428,7 @@ static bool pixel_to_angle_iteration(NpyIter *iter, int lonlat, int nest, int de
                                      npy_intp start_idx, npy_intp end_idx, char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     double theta, phi;
     healpix_info hpx;
@@ -432,38 +449,43 @@ static bool pixel_to_angle_iteration(NpyIter *iter, int lonlat, int nest, int de
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        int64_t *pix = (int64_t *)dataptrarray[1];
-        double *outa = (double *)dataptrarray[2];
-        double *outb = (double *)dataptrarray[3];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            int64_t *pix = (int64_t *)(dataptrarray[1] + j * strides[1]);
+            double *outa = (double *)(dataptrarray[2] + j * strides[2]);
+            double *outb = (double *)(dataptrarray[3] + j * strides[3]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
+            }
+
+            if (!hpgeom_check_pixel(&hpx, *pix, err)) {
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
+
+            pix2ang(&hpx, *pix, &theta, &phi);
+
+            if (lonlat) {
+                // We can skip error checking since theta/phi will always be
+                // within range on output.
+                hpgeom_thetaphi_to_lonlat(theta, phi, outa, outb, (bool)degrees, false, err);
+            } else {
+                *outa = theta;
+                *outb = phi;
+            }
         }
-
-        if (!hpgeom_check_pixel(&hpx, *pix, err)) {
-            return false;
-        }
-
-        pix2ang(&hpx, *pix, &theta, &phi);
-
-        if (lonlat) {
-            // We can skip error checking since theta/phi will always be
-            // within range on output.
-            hpgeom_thetaphi_to_lonlat(theta, phi, outa, outb, (bool)degrees, false, err);
-        } else {
-            *outa = theta;
-            *outb = phi;
-        }
-
     } while (iternext(iter));
 
     return true;
@@ -524,9 +546,10 @@ static PyObject *pixel_to_angle(PyObject *dummy, PyObject *args, PyObject *kwarg
     op_flags[3] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[3] = PyArray_DescrFromType(NPY_DOUBLE);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(4, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -686,6 +709,67 @@ fail:
     return NULL;
 }
 
+// Up to this many runs are converted without allocating memory.
+#define SMALL_RUNS 256
+
+// Sort runs by the starting pixel, with a radix sort.  tmp is a work array of the same size;
+// returns whichever of the two arrays has the result.
+static ring_run *sort_runs(ring_run *runs, ring_run *tmp, size_t n) {
+    if (n <= 64) {
+        for (size_t i = 1; i < n; i++) {
+            ring_run val = runs[i];
+            size_t j = i;
+            for (; j > 0 && runs[j - 1].start > val.start; j--) runs[j] = runs[j - 1];
+            runs[j] = val;
+        }
+        return runs;
+    }
+    int64_t lo = runs[0].start, hi = runs[0].start;
+    for (size_t i = 1; i < n; i++) {
+        if (runs[i].start < lo) lo = runs[i].start;
+        if (runs[i].start > hi) hi = runs[i].start;
+    }
+    ring_run *src = runs, *dst = tmp;
+    for (int shift = 0; shift < 64 && ((hi - lo) >> shift) > 0; shift += 11) {
+        size_t offsets[2048] = {0};
+        for (size_t i = 0; i < n; i++) offsets[((src[i].start - lo) >> shift) & 2047]++;
+        size_t total = 0;
+        for (int i = 0; i < 2048; i++) {
+            size_t count = offsets[i];
+            offsets[i] = total;
+            total += count;
+        }
+        for (size_t i = 0; i < n; i++)
+            dst[offsets[((src[i].start - lo) >> shift) & 2047]++] = src[i];
+        ring_run *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    return src;
+}
+
+// Fill pix with the sorted ring pixels in the ranges of nest pixels.
+// Whole runs are converted and sorted, because there are many fewer of them than pixels.
+// Returns false if out of memory.
+static bool fill_ring_pixels(healpix_info *hpx, i64rangeset *pixset, int64_t *pix) {
+    size_t n_range = pixset->stack->size / 2;
+    ring_run stack_runs[2 * SMALL_RUNS];
+    size_t n = nest_ranges_count_runs(hpx, pixset->stack->data, n_range);
+    ring_run *runs = stack_runs;
+    if (n > SMALL_RUNS) {
+        runs = malloc(2 * n * sizeof(ring_run));
+        if (runs == NULL) return false;
+    }
+    size_t n_run = nest_ranges_to_ring_runs(hpx, pixset->stack->data, n_range, runs);
+    ring_run *sorted = sort_runs(runs, runs + n, n_run);
+    for (size_t i = 0; i < n_run; i++) {
+        int64_t start = sorted[i].start, size = sorted[i].size;
+        for (int64_t j = 0; j < size; j++) *pix++ = start + j;
+    }
+    if (runs != stack_runs) free(runs);
+    return true;
+}
+
 static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_pixel_ranges,
                                          int convert, healpix_info *hpx) {
     // Convenience routine to share code between query returns.
@@ -711,14 +795,22 @@ static PyObject *create_query_return_arr(struct i64rangeset *pixset, int return_
         if (return_arr == NULL) goto fail;
         int64_t *pix_data = (int64_t *)PyArray_DATA((PyArrayObject *)return_arr);
 
-        i64rangeset_fill_buffer(pixset, npix, pix_data);
+        bool sorted = true;
+
+        NPY_BEGIN_ALLOW_THREADS
 
         if (convert) {
-            // Convert from nest to ring
-            for (size_t i = 0; i < npix; i++) pix_data[i] = nest2ring(hpx, pix_data[i]);
+            // Convert from nest to ring, and sort the pixels as is expected.
+            sorted = fill_ring_pixels(hpx, pixset, pix_data);
+        } else {
+            i64rangeset_fill_buffer(pixset, npix, pix_data);
+        }
 
-            // And sort the pixels, as is expected.
-            PyArray_Sort((PyArrayObject *)return_arr, 0, NPY_QUICKSORT);
+        NPY_END_ALLOW_THREADS
+
+        if (!sorted) {
+            PyErr_NoMemory();
+            goto fail;
         }
     }
 
@@ -744,7 +836,7 @@ PyDoc_STRVAR(query_circle_doc,
              "pixels are in the desired reference frame.\n"
              "\n"
              "Parameters\n"
-             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR
+             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR_WRAP
              "radius : `float`\n"
              "    The radius of the circle. Degrees if degrees=True otherwise radians.\n"
              "inclusive : `bool`, optional\n"
@@ -832,7 +924,7 @@ static PyObject *query_circle(PyObject *dummy, PyObject *args, PyObject *kwargs)
             goto fail;
         }
         theta = a;
-        phi = b;
+        phi = hpgeom_wrap_phi(b);
     }
 
     if (!hpgeom_check_radius(radius, err)) {
@@ -912,7 +1004,7 @@ PyDoc_STRVAR(query_polygon_doc,
              "that the output pixels are in the desired reference frame.\n"
              "\n"
              "Parameters\n"
-             "----------\n" NSIDE_DOC_PAR "a, b : `np.ndarray` (N,)\n" AB_DOC_DESCR
+             "----------\n" NSIDE_DOC_PAR "a, b : `np.ndarray` (N,)\n" AB_DOC_DESCR_WRAP
              "inclusive : `bool`, optional\n"
              "    If False, return the exact set of pixels whose pixel centers lie\n"
              "    within the polygon. If True, return all pixels that overlap with\n"
@@ -934,7 +1026,8 @@ PyDoc_STRVAR(query_polygon_doc,
              "    If vertices are out of range.\n"
              "RuntimeError\n"
              "    If polygon does not have at least 3 vertices, or polygon is not simple\n"
-             "    (edges cross), or there is an internal error.\n"
+             "    (edges cross), or polygon is non-convex and nside is not a power of 2,\n"
+             "    or there is an internal error.\n"
              "\n"
              "Notes\n"
              "-----\n"
@@ -1063,7 +1156,7 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
                 goto fail;
             }
             theta = a_data[i];
-            phi = b_data[i];
+            phi = hpgeom_wrap_phi(b_data[i]);
         }
         vertices->data[i].theta = theta;
         vertices->data[i].phi = phi;
@@ -1088,21 +1181,34 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
     }
 
     int convert_back_to_ring = 0;
+    int warn_nonconvex = 0;
 
     NPY_BEGIN_ALLOW_THREADS
 
-    query_polygon(&hpx, vertices, fact, pixset, &status, err);
-
-    if ((scheme == RING) & (!status) & (strstr(err, "require nest") != NULL)) {
+    if (scheme == RING && polygon_needs_nest(&hpx, vertices)) {
         convert_back_to_ring = 1;
         healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
-        status = 1;
         query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+    } else {
+        query_polygon(&hpx, vertices, fact, pixset, &status, err);
+    }
+
+    if ((scheme == RING) && (!status) && (strstr(err, "require nest") != NULL)) {
+        if (nside & (nside - 1)) {
+            snprintf(err, ERR_SIZE,
+                     "Non-convex polygons are only supported if nside is a power of 2.");
+        } else {
+            convert_back_to_ring = 1;
+            warn_nonconvex = 1;
+            healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
+            status = 1;
+            query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+        }
     }
 
     NPY_END_ALLOW_THREADS
 
-    if (convert_back_to_ring) {
+    if (warn_nonconvex) {
         PyErr_WarnEx(PyExc_ResourceWarning,
                      "Non-convex polygon detected, which is only supported with nest ordering. "
                      "Result will be converted from nest->ring and sorted",
@@ -1150,7 +1256,7 @@ PyDoc_STRVAR(query_ellipse_doc,
              "rotated such that the output pixels are in the desired reference frame.\n"
              "\n"
              "Parameters\n"
-             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR
+             "----------\n" NSIDE_DOC_PAR "a, b : `float`\n" AB_DOC_DESCR_WRAP
              "semi_major, semi_minor : `float`\n"
              "    The semi-major and semi-minor axes of the ellipse. Degrees if degrees=True\n"
              "    and lonlat=True, otherwise radians. The semi-major axis must be >= the\n"
@@ -1249,7 +1355,7 @@ static PyObject *query_ellipse_meth(PyObject *dummy, PyObject *args, PyObject *k
             goto fail;
         }
         theta = a;
-        phi = b;
+        phi = hpgeom_wrap_phi(b);
     }
 
     if (!hpgeom_check_semi(semi_major, semi_minor, err)) {
@@ -1328,14 +1434,16 @@ PyDoc_STRVAR(
     "otherwise [theta, phi] (in degrees if lonlat=True and degrees=True, otherwise\n"
     "radians). The box will have boundaries in constant longitude/latitude, rather\n"
     "than great circle boundaries as with query_polygon. If a0 > a1 then the box will\n"
-    "wrap around 360 degrees. If a0 == 0.0 and a1 == 360.0 then the box will contain\n"
-    "points at all longitudes. If b0 == 90.0 or -90.0 then the box will be an arc\n"
-    "of a circle with the center at the north/south pole. If the ``query_frame`` and\n"
+    "wrap around 360 degrees. If a1 - a0 >= 360.0 then the box will contain\n"
+    "points at all longitudes. A box with zero width or height does not contain or\n"
+    "overlap with any pixels, even if inclusive is True. If b0 == 90.0 or -90.0 then\n"
+    "the box will be an arc of a circle with the center at the north/south pole.\n"
+    "If the ``query_frame`` and\n"
     "``pixel_frame`` are not the same then the query parameters will be rotated such\n"
     "that the output pixels are in the desired reference frame.\n"
     "\n"
     "Parameters\n"
-    "----------\n" NSIDE_DOC_PAR "a0, a1, b0, b1 : `float`\n" AB_DOC_DESCR
+    "----------\n" NSIDE_DOC_PAR "a0, a1, b0, b1 : `float`\n" AB_DOC_DESCR_WRAP
     "inclusive : `bool`, optional\n"
     "    If False, return the exact set of pixels whose pixel centers lie\n"
     "    within the box. If True, return all pixels that overlap with\n"
@@ -1366,6 +1474,18 @@ PyDoc_STRVAR(
     "For inclusive=True, the algorithm may return some pixels which do not overlap\n"
     "with the box. Higher fact values result in fewer false positives at the\n"
     "expense of increased run time.\n");
+
+// Does the longitude range cover (at least) the full circle?  The small tolerance allows
+// for rounding in the difference.
+static bool is_full_circle(double lon0, double lon1, double circle) {
+    return (lon1 - lon0) >= circle * (1.0 - 1e-14);
+}
+
+// Do the longitudes wrap to the same value, for a range which is not the full circle?  This is
+// checked before wrapping, because rounding could then turn it into (almost) the full circle.
+static bool is_zero_width(double lon0, double lon1, double circle) {
+    return (lon1 <= lon0) && fabs(remainder(lon1 - lon0, circle)) <= circle * 1e-14;
+}
 
 static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwargs) {
     int64_t nside;
@@ -1419,9 +1539,10 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
     }
 
     double theta0, theta1, phi0, phi1;
-    bool full_lon = false;
+    bool full_lon = false, zero_lon = false;
     if (lonlat) {
-        if (a0 == 0.0 && a1 == 360.0) full_lon = true;
+        full_lon = is_full_circle(a0, a1, degrees ? 360.0 : HPG_TWO_PI);
+        zero_lon = is_zero_width(a0, a1, degrees ? 360.0 : HPG_TWO_PI);
         if (b0 > b1) {
             PyErr_SetString(PyExc_ValueError, "b1/lat1 must be >= b0/lat0.");
             goto fail;
@@ -1436,7 +1557,8 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             goto fail;
         }
     } else {
-        if (b0 == 0.0 && b1 == HPG_TWO_PI) full_lon = true;
+        full_lon = is_full_circle(b0, b1, HPG_TWO_PI);
+        zero_lon = is_zero_width(b0, b1, HPG_TWO_PI);
         if (a0 > a1) {
             PyErr_SetString(PyExc_ValueError, "a1/colatitude1 must be <= a0/colatitude0.");
             goto fail;
@@ -1446,13 +1568,13 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             goto fail;
         }
         theta0 = a0;
-        phi0 = b0;
+        phi0 = hpgeom_wrap_phi(b0);
         if (!hpgeom_check_theta_phi(a1, b1, err)) {
             PyErr_SetString(PyExc_ValueError, err);
             goto fail;
         }
         theta1 = a1;
-        phi1 = b1;
+        phi1 = hpgeom_wrap_phi(b1);
     }
 
     if (!nest) {
@@ -1483,7 +1605,10 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
         }
     }
 
-    if (!(theta0 == theta1 || (phi0 == phi1 && !full_lon))) {
+    if (phi0 == phi1 && !full_lon) zero_lon = true;
+
+    // A box without any area does not contain or overlap with any pixels.
+    if (theta0 != theta1 && !zero_lon) {
         NPY_BEGIN_ALLOW_THREADS
 
         double p[3] = {0.0, 0.0, 1.0};
@@ -1504,8 +1629,8 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
             hpg_rotate_vec(R, m, m);
         }
 
-        query_box_vec(&hpx, p, theta0, theta1, n0, n1, m, lune_union, full_lon, fact, pixset,
-                      &status, err);
+        query_box_vec(&hpx, p, theta0, theta1, n0, n1, m, lune_union, full_lon,
+                      0.5 * fmodulo(phi1 - phi0, HPG_TWO_PI), fact, pixset, &status, err);
 
         NPY_END_ALLOW_THREADS
     }
@@ -1552,6 +1677,7 @@ static bool nest_to_ring_iteration(NpyIter *iter, npy_intp start_idx, npy_intp e
                                    char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -1570,28 +1696,33 @@ static bool nest_to_ring_iteration(NpyIter *iter, npy_intp start_idx, npy_intp e
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        int64_t *nest_pix = (int64_t *)dataptrarray[1];
-        int64_t *ring_pix = (int64_t *)dataptrarray[2];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, NEST, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            int64_t *nest_pix = (int64_t *)(dataptrarray[1] + j * strides[1]);
+            int64_t *ring_pix = (int64_t *)(dataptrarray[2] + j * strides[2]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, NEST, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, NEST);
+                last_nside = *nside;
+                started = true;
+            }
+
+            if (!hpgeom_check_pixel(&hpx, *nest_pix, err)) {
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, NEST);
-            last_nside = *nside;
-            started = true;
+
+            *ring_pix = nest2ring(&hpx, *nest_pix);
         }
-
-        if (!hpgeom_check_pixel(&hpx, *nest_pix, err)) {
-            return false;
-        }
-
-        *ring_pix = nest2ring(&hpx, *nest_pix);
-
     } while (iternext(iter));
 
     return true;
@@ -1646,9 +1777,10 @@ static PyObject *nest_to_ring(PyObject *dummy, PyObject *args, PyObject *kwargs)
     op_flags[2] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[2] = PyArray_DescrFromType(NPY_INT64);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(3, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -1822,6 +1954,7 @@ static bool ring_to_nest_iteration(NpyIter *iter, npy_intp start_idx, npy_intp e
                                    char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -1840,28 +1973,33 @@ static bool ring_to_nest_iteration(NpyIter *iter, npy_intp start_idx, npy_intp e
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        int64_t *ring_pix = (int64_t *)dataptrarray[1];
-        int64_t *nest_pix = (int64_t *)dataptrarray[2];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, NEST, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            int64_t *ring_pix = (int64_t *)(dataptrarray[1] + j * strides[1]);
+            int64_t *nest_pix = (int64_t *)(dataptrarray[2] + j * strides[2]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, NEST, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, NEST);
+                last_nside = *nside;
+                started = true;
+            }
+
+            if (!hpgeom_check_pixel(&hpx, *ring_pix, err)) {
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, NEST);
-            last_nside = *nside;
-            started = true;
+
+            *nest_pix = ring2nest(&hpx, *ring_pix);
         }
-
-        if (!hpgeom_check_pixel(&hpx, *ring_pix, err)) {
-            return false;
-        }
-
-        *nest_pix = ring2nest(&hpx, *ring_pix);
-
     } while (iternext(iter));
 
     return true;
@@ -1916,9 +2054,10 @@ static PyObject *ring_to_nest(PyObject *dummy, PyObject *args, PyObject *kwargs)
     op_flags[2] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[2] = PyArray_DescrFromType(NPY_INT64);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(3, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -2099,11 +2238,12 @@ PyDoc_STRVAR(
     "    compatible, or step is not positive.\n");
 
 // Core processing logic for boundaries - used by both single and multi-threaded paths
-static bool boundaries_iteration(NpyIter *iter, int lonlat, int nest, int degrees, long step,
+static bool boundaries_iteration(NpyIter *iter, int lonlat, int nest, int degrees, int64_t step,
                                  double *as, double *bs, npy_intp start_idx, npy_intp end_idx,
                                  char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -2133,47 +2273,54 @@ static bool boundaries_iteration(NpyIter *iter, int lonlat, int nest, int degree
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        int64_t *pix = (int64_t *)dataptrarray[1];
+        npy_intp count = *countptr;
+        npy_intp start = NpyIter_GetIterIndex(iter);
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            int64_t *pix = (int64_t *)(dataptrarray[1] + j * strides[1]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    pointingarr_delete(ptg_arr);
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
+            }
+
+            if (!hpgeom_check_pixel(&hpx, *pix, err)) {
                 pointingarr_delete(ptg_arr);
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
-        }
 
-        if (!hpgeom_check_pixel(&hpx, *pix, err)) {
-            pointingarr_delete(ptg_arr);
-            return false;
-        }
+            boundaries(&hpx, *pix, step, ptg_arr, &status);
+            if (!status) {
+                snprintf(err, ERR_SIZE, "boundaries() failed");
+                pointingarr_delete(ptg_arr);
+                return false;
+            }
 
-        boundaries(&hpx, *pix, step, ptg_arr, &status);
-        if (!status) {
-            snprintf(err, ERR_SIZE, "boundaries() failed");
-            pointingarr_delete(ptg_arr);
-            return false;
-        }
-
-        for (size_t i = 0; i < ptg_arr->size; i++) {
-            size_t index = ptg_arr->size * NpyIter_GetIterIndex(iter) + i;
-            if (lonlat) {
-                // We can skip error checking since theta/phi will always be
-                // within range on output.
-                hpgeom_thetaphi_to_lonlat(ptg_arr->data[i].theta, ptg_arr->data[i].phi,
-                                          &as[index], &bs[index], (bool)degrees, false, err);
-            } else {
-                as[index] = ptg_arr->data[i].theta;
-                bs[index] = ptg_arr->data[i].phi;
+            for (size_t i = 0; i < ptg_arr->size; i++) {
+                size_t index = ptg_arr->size * (start + j) + i;
+                if (lonlat) {
+                    // We can skip error checking since theta/phi will always be
+                    // within range on output.
+                    hpgeom_thetaphi_to_lonlat(ptg_arr->data[i].theta, ptg_arr->data[i].phi,
+                                              &as[index], &bs[index], (bool)degrees, false,
+                                              err);
+                } else {
+                    as[index] = ptg_arr->data[i].theta;
+                    bs[index] = ptg_arr->data[i].phi;
+                }
             }
         }
-
     } while (iternext(iter));
 
     pointingarr_delete(ptg_arr);
@@ -2201,7 +2348,7 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
     int lonlat = 1;
     int nest = 1;
     int degrees = 1;
-    long step = 1;
+    long long step = 1;
     int n_threads = 1;
     static char *kwlist[] = {"nside", "pix",     "step",      "lonlat",
                              "nest",  "degrees", "n_threads", NULL};
@@ -2224,6 +2371,10 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
         PyErr_SetString(PyExc_ValueError, "step must be positive.");
         goto fail;
     }
+    if (step > INT32_MAX) {
+        PyErr_SetString(PyExc_ValueError, "step is too large.");
+        goto fail;
+    }
 
     if (PyArray_NDIM((PyArrayObject *)pix_arr) > 1) {
         PyErr_SetString(PyExc_ValueError, "pix array must be at most 1D.");
@@ -2243,9 +2394,10 @@ static PyObject *boundaries_meth(PyObject *dummy, PyObject *args, PyObject *kwar
     op_flags[1] = NPY_ITER_READONLY;
     op_dtypes[1] = NULL;
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(2, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -2439,13 +2591,20 @@ PyDoc_STRVAR(vector_to_pixel_doc,
              "    z coordinates for vectors.\n" NEST_DOC_PAR N_THREADS_PAR
              "\n"
              "Returns\n"
-             "-------\n" PIX_DOC_PAR);
+             "-------\n" PIX_DOC_PAR
+             "\n"
+             "Raises\n"
+             "------\n"
+             "ValueError\n"
+             "    If vectors are not finite or have zero length, or arrays cannot be\n"
+             "    broadcast together.\n");
 
 // Core processing logic for vector_to_pixel - used by both single and multi-threaded paths
 static bool vector_to_pixel_iteration(NpyIter *iter, int nest, npy_intp start_idx,
                                       npy_intp end_idx, char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -2466,29 +2625,44 @@ static bool vector_to_pixel_iteration(NpyIter *iter, int nest, npy_intp start_id
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        double *x = (double *)dataptrarray[1];
-        double *y = (double *)dataptrarray[2];
-        double *z = (double *)dataptrarray[3];
-        int64_t *outpix = (int64_t *)dataptrarray[4];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            double *x = (double *)(dataptrarray[1] + j * strides[1]);
+            double *y = (double *)(dataptrarray[2] + j * strides[2]);
+            double *z = (double *)(dataptrarray[3] + j * strides[3]);
+            int64_t *outpix = (int64_t *)(dataptrarray[4] + j * strides[4]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
+            }
+
+            vec.x = *x;
+            vec.y = *y;
+            vec.z = *z;
+
+            // This is false if there are any NaNs.
+            double norm2 = vec.x * vec.x + vec.y * vec.y + vec.z * vec.z;
+            if (!(norm2 >= DBL_MIN && norm2 <= DBL_MAX)) {
+                snprintf(err, ERR_SIZE,
+                         "vector (%g, %g, %g) must be finite and have non-zero length", vec.x,
+                         vec.y, vec.z);
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
+
+            *outpix = vec2pix(&hpx, &vec);
         }
-
-        vec.x = *x;
-        vec.y = *y;
-        vec.z = *z;
-        *outpix = vec2pix(&hpx, &vec);
-
     } while (iternext(iter));
 
     return true;
@@ -2555,9 +2729,10 @@ static PyObject *vector_to_pixel(PyObject *dummy, PyObject *args, PyObject *kwar
     op_flags[4] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[4] = PyArray_DescrFromType(NPY_INT64);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(5, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -2741,6 +2916,7 @@ static bool pixel_to_vector_iteration(NpyIter *iter, int nest, npy_intp start_id
                                       npy_intp end_idx, char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -2761,33 +2937,38 @@ static bool pixel_to_vector_iteration(NpyIter *iter, int nest, npy_intp start_id
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        int64_t *pix = (int64_t *)dataptrarray[1];
-        double *x = (double *)dataptrarray[2];
-        double *y = (double *)dataptrarray[3];
-        double *z = (double *)dataptrarray[4];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            int64_t *pix = (int64_t *)(dataptrarray[1] + j * strides[1]);
+            double *x = (double *)(dataptrarray[2] + j * strides[2]);
+            double *y = (double *)(dataptrarray[3] + j * strides[3]);
+            double *z = (double *)(dataptrarray[4] + j * strides[4]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
+            }
+
+            if (!hpgeom_check_pixel(&hpx, *pix, err)) {
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
+
+            vec = pix2vec(&hpx, *pix);
+            *x = vec.x;
+            *y = vec.y;
+            *z = vec.z;
         }
-
-        if (!hpgeom_check_pixel(&hpx, *pix, err)) {
-            return false;
-        }
-
-        vec = pix2vec(&hpx, *pix);
-        *x = vec.x;
-        *y = vec.y;
-        *z = vec.z;
-
     } while (iternext(iter));
 
     return true;
@@ -2849,9 +3030,10 @@ static PyObject *pixel_to_vector(PyObject *dummy, PyObject *args, PyObject *kwar
     op_flags[4] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[4] = PyArray_DescrFromType(NPY_DOUBLE);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(5, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -3039,6 +3221,7 @@ static bool neighbors_iteration(NpyIter *iter, int nest, int64_t *neighbor_pixel
                                 npy_intp start_idx, npy_intp end_idx, char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -3073,38 +3256,44 @@ static bool neighbors_iteration(NpyIter *iter, int nest, int64_t *neighbor_pixel
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        int64_t *pix = (int64_t *)dataptrarray[1];
+        npy_intp count = *countptr;
+        npy_intp start = NpyIter_GetIterIndex(iter);
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            int64_t *pix = (int64_t *)(dataptrarray[1] + j * strides[1]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    i64stack_delete(neigh);
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
+            }
+
+            if (!hpgeom_check_pixel(&hpx, *pix, err)) {
                 i64stack_delete(neigh);
                 return false;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
-        }
 
-        if (!hpgeom_check_pixel(&hpx, *pix, err)) {
-            i64stack_delete(neigh);
-            return false;
-        }
+            neighbors(&hpx, *pix, neigh, &status, err);
+            if (!status) {
+                i64stack_delete(neigh);
+                return false;
+            }
 
-        neighbors(&hpx, *pix, neigh, &status, err);
-        if (!status) {
-            i64stack_delete(neigh);
-            return false;
+            for (size_t i = 0; i < neigh->size; i++) {
+                size_t index = neigh->size * (start + j) + i;
+                neighbor_pixels[index] = neigh->data[i];
+            }
         }
-
-        for (size_t i = 0; i < neigh->size; i++) {
-            size_t index = neigh->size * NpyIter_GetIterIndex(iter) + i;
-            neighbor_pixels[index] = neigh->data[i];
-        }
-
     } while (iternext(iter));
 
     i64stack_delete(neigh);
@@ -3168,9 +3357,10 @@ static PyObject *neighbors_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
     op_flags[1] = NPY_ITER_READONLY;
     op_dtypes[1] = NULL;
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(2, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -3353,6 +3543,7 @@ static bool max_pixel_radius_iteration(NpyIter *iter, int degrees, npy_intp star
                                        npy_intp end_idx, char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     healpix_info hpx;
     int64_t last_nside = -1;
@@ -3371,24 +3562,29 @@ static bool max_pixel_radius_iteration(NpyIter *iter, int degrees, npy_intp star
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        double *pixrad = (double *)dataptrarray[1];
+        npy_intp count = *countptr;
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, RING, err)) {
-                return false;
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            double *pixrad = (double *)(dataptrarray[1] + j * strides[1]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, RING, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, RING);
+                last_nside = *nside;
+                started = true;
             }
-            hpx = healpix_info_from_nside(*nside, RING);
-            last_nside = *nside;
-            started = true;
+
+            *pixrad = max_pixrad(&hpx);
+            if (degrees) *pixrad *= HPG_R2D;
         }
-
-        *pixrad = max_pixrad(&hpx);
-        if (degrees) *pixrad *= HPG_R2D;
-
     } while (iternext(iter));
 
     return true;
@@ -3439,9 +3635,10 @@ static PyObject *max_pixel_radius(PyObject *dummy, PyObject *args, PyObject *kwa
     op_flags[1] = NPY_ITER_WRITEONLY | NPY_ITER_ALLOCATE;
     op_dtypes[1] = PyArray_DescrFromType(NPY_DOUBLE);
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(2, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,
@@ -3618,6 +3815,7 @@ static bool get_interpolation_weights_iteration(NpyIter *iter, int lonlat, int n
                                                 char *err) {
     NpyIter_IterNextFunc *iternext;
     char **dataptrarray;
+    npy_intp *strides, *countptr;
     char *errmsg;
     double theta, phi;
     healpix_info hpx;
@@ -3638,39 +3836,45 @@ static bool get_interpolation_weights_iteration(NpyIter *iter, int lonlat, int n
     }
 
     dataptrarray = NpyIter_GetDataPtrArray(iter);
+    strides = NpyIter_GetInnerStrideArray(iter);
+    countptr = NpyIter_GetInnerLoopSizePtr(iter);
 
     do {
-        int64_t *nside = (int64_t *)dataptrarray[0];
-        double *a = (double *)dataptrarray[1];
-        double *b = (double *)dataptrarray[2];
+        npy_intp count = *countptr;
+        npy_intp start = NpyIter_GetIterIndex(iter);
 
-        // Re-initialize healpix_info when nside changes
-        if ((!started) || (*nside != last_nside)) {
-            if (!hpgeom_check_nside(*nside, scheme, err)) {
-                return false;
+        for (npy_intp j = 0; j < count; j++) {
+            int64_t *nside = (int64_t *)(dataptrarray[0] + j * strides[0]);
+            double *a = (double *)(dataptrarray[1] + j * strides[1]);
+            double *b = (double *)(dataptrarray[2] + j * strides[2]);
+
+            // Re-initialize healpix_info when nside changes
+            if ((!started) || (*nside != last_nside)) {
+                if (!hpgeom_check_nside(*nside, scheme, err)) {
+                    return false;
+                }
+                hpx = healpix_info_from_nside(*nside, scheme);
+                last_nside = *nside;
+                started = true;
             }
-            hpx = healpix_info_from_nside(*nside, scheme);
-            last_nside = *nside;
-            started = true;
+
+            // Convert angles
+            if (lonlat) {
+                if (!hpgeom_lonlat_to_thetaphi(*a, *b, &theta, &phi, (bool)degrees, err)) {
+                    return false;
+                }
+            } else {
+                if (!hpgeom_check_theta_phi(*a, *b, err)) {
+                    return false;
+                }
+                theta = *a;
+                phi = hpgeom_wrap_phi(*b);
+            }
+
+            // Get current index and compute interpolation weights
+            size_t index = 4 * (start + j);
+            get_interpol(&hpx, theta, phi, &pixels[index], &weights[index]);
         }
-
-        // Convert angles
-        if (lonlat) {
-            if (!hpgeom_lonlat_to_thetaphi(*a, *b, &theta, &phi, (bool)degrees, err)) {
-                return false;
-            }
-        } else {
-            if (!hpgeom_check_theta_phi(*a, *b, err)) {
-                return false;
-            }
-            theta = *a;
-            phi = *b;
-        }
-
-        // Get current index and compute interpolation weights
-        size_t index = 4 * NpyIter_GetIterIndex(iter);
-        get_interpol(&hpx, theta, phi, &pixels[index], &weights[index]);
-
     } while (iternext(iter));
 
     return true;
@@ -3745,9 +3949,10 @@ static PyObject *get_interpolation_weights(PyObject *dummy, PyObject *args, PyOb
     op_flags[2] = NPY_ITER_READONLY;
     op_dtypes[2] = NULL;
 
-    npy_uint32 iter_flags = NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED;
+    npy_uint32 iter_flags =
+        NPY_ITER_ZEROSIZE_OK | NPY_ITER_RANGED | NPY_ITER_BUFFERED | NPY_ITER_EXTERNAL_LOOP;
     if (n_threads > 1) {
-        iter_flags |= NPY_ITER_DELAY_BUFALLOC | NPY_ITER_GROWINNER;
+        iter_flags |= NPY_ITER_DELAY_BUFALLOC;
     }
 
     iter = NpyIter_MultiNew(3, op, iter_flags, NPY_KEEPORDER, NPY_NO_CASTING, op_flags,

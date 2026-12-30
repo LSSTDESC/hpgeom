@@ -362,6 +362,27 @@ def test_query_box_empty():
     assert pixels.size == 0
 
 
+@pytest.mark.parametrize("inclusive", [False, True])
+@pytest.mark.parametrize("nest", [False, True])
+def test_query_box_zero_size(inclusive, nest):
+    """Test that a box with zero width or height is always empty."""
+    kwargs = {"inclusive": inclusive, "nest": nest}
+
+    for lon in np.arange(-360.0, 720.0, 7.3).tolist() + [0.0, 0.5, 2.5, 4.0, 9.5, 360.0]:
+        assert hpgeom.query_box(64, lon, lon, -10.0, 10.0, **kwargs).size == 0
+        assert hpgeom.query_box(64, lon, lon - 360.0, -10.0, 10.0, **kwargs).size == 0
+        assert hpgeom.query_box(64, lon, lon + 10.0, 5.0, 5.0, **kwargs).size == 0
+
+        phi = np.deg2rad(lon)
+        for phi1 in (phi, phi - 2*np.pi):
+            box = hpgeom.query_box(64, phi, phi1, -0.1, 0.1, degrees=False, **kwargs)
+            assert box.size == 0
+            box = hpgeom.query_box(64, 1.0, 2.0, phi, phi1, lonlat=False, **kwargs)
+            assert box.size == 0
+
+    assert hpgeom.query_box(64, 1.0, 2.0, 2*np.pi, 0.0, lonlat=False, **kwargs).size == 0
+
+
 def test_query_box_radians():
     """Test query_box, use lonlat and radians."""
     nside = 1024
@@ -601,12 +622,6 @@ def test_query_box_badinputs():
     with pytest.raises(ValueError, match=r"colatitude \(theta\) .* out of range"):
         hpgeom.query_box(2048, 0.0, np.pi + 1, 0.0, 0.2, lonlat=False)
 
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        hpgeom.query_box(2048, 0.0, 0.1, -0.1, 0.2, lonlat=False)
-
-    with pytest.raises(ValueError, match=r"longitude \(phi\) .* out of range"):
-        hpgeom.query_box(2048, 0.0, 0.1, 0.1, 3*np.pi, lonlat=False)
-
     with pytest.raises(ValueError, match=r"b1/lat1 must be >= b0/lat0"):
         hpgeom.query_box(2048, 0.0, 0.1, 1.0, 0.0)
 
@@ -632,3 +647,27 @@ def test_query_box_badinputs():
     # Check resource warning
     with pytest.warns(ResourceWarning, match=r"natively supports nest ordering"):
         hpgeom.query_box(1024, 0.0, 1.0, 0.0, 1.0, nest=False)
+
+
+@pytest.mark.parametrize("lons", [(-180.0, 180.0), (10.0, 370.0), (0.1, 360.1), (-360.0, 0.0), (0.0, 720.0)])
+@pytest.mark.parametrize("degrees", [True, False])
+@pytest.mark.parametrize("inclusive", [True, False])
+def test_query_box_full_circle_offset(lons, degrees, inclusive):
+    """Test boxes that cover all longitudes, without starting at 0."""
+    pixels_ref = hpgeom.query_box(64, 0.0, 360.0, -10.0, 10.0, inclusive=inclusive)
+    assert pixels_ref.size > 0
+
+    args = [lons[0], lons[1], -10.0, 10.0]
+    if not degrees:
+        args = np.deg2rad(args)
+
+    pixels = hpgeom.query_box(64, *args, degrees=degrees, inclusive=inclusive)
+    np.testing.assert_array_equal(pixels, pixels_ref)
+
+
+def test_query_box_almost_full_circle():
+    """Test that boxes that nearly cover all longitudes still have a gap."""
+    pixels_ref = hpgeom.query_box(64, 0.0, 360.0, -10.0, 10.0)
+    pixels = hpgeom.query_box(64, -179.0, 179.0, -10.0, 10.0)
+    lon, _ = hpgeom.pixel_to_angle(64, pixels_ref)
+    np.testing.assert_array_equal(pixels, pixels_ref[np.abs(lon - 180.0) >= 1.0])

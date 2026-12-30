@@ -61,10 +61,21 @@ typedef struct healpix_info {
     Scheme scheme;
 } healpix_info;
 
+/* A run of consecutive ring pixels. */
+typedef struct ring_run {
+    int64_t start;
+    int64_t size;
+} ring_run;
+
 healpix_info healpix_info_from_order(int order, enum Scheme scheme);
 healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme);
 
-double fmodulo(double v1, double v2);
+static inline double fmodulo(double v1, double v2) {
+    // modulus function that returns values in range [0, v2)
+    if (v1 >= 0) return (v1 < v2) ? v1 : fmod(v1, v2);
+    double tmp = fmod(v1, v2) + v2;
+    return (tmp == v2) ? 0. : tmp;
+}
 
 int64_t ang2pix(healpix_info *hpx, double theta, double phi);
 int64_t loc2pix(healpix_info *hpx, double z, double phi, double sth, bool hav_sth);
@@ -83,6 +94,9 @@ void nest2xyf(healpix_info *hpx, int64_t pix, int *ix, int *iy, int *face_num);
 void ring2xyf(healpix_info *hpx, int64_t pix, int *ix, int *iy, int *face_num);
 int64_t nest2ring(healpix_info *hpx, int64_t pix);
 int64_t ring2nest(healpix_info *hpx, int64_t pix);
+size_t nest_ranges_count_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range);
+size_t nest_ranges_to_ring_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range,
+                                ring_run *runs);
 vec3 pix2vec(healpix_info *hpx, int64_t pix);
 int64_t vec2pix(healpix_info *hpx, vec3 *vec);
 
@@ -94,9 +108,6 @@ void get_ring_info_small(healpix_info *hpx, int64_t ring, int64_t *startpix, int
                          bool *shifted);
 
 double max_pixrad(healpix_info *hpx);
-bool check_pixel_ring(healpix_info *hpx1, healpix_info *hpx2, int64_t pix, int64_t nr,
-                      int64_t ipix1, int fct, double cz, double cphi, double cosrp2,
-                      int64_t cpix);
 void check_pixel_nest(int o, int order_, int omax, int zone, struct i64rangeset *pixset,
                       int64_t pix, struct i64stack *stk, bool inclusive, int *stacktop,
                       int *status, char *err);
@@ -108,16 +119,18 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
                    int *status, char *err);
 void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, double ptg_theta1,
                    const double n0[3], const double n1[3], const double m[3], bool lune_union,
-                   bool full_lon, int fact, struct i64rangeset *pixset, int *status,
-                   char *err);
+                   bool full_lon, double half_width, int fact, struct i64rangeset *pixset,
+                   int *status, char *err);
 
 void xyf2loc(double x, double y, int face, double *z, double *phi, double *sth,
              bool *have_sth);
 void locToVec3(double z, double phi, double sth, bool have_sth, vec3 *vec);
 void boundaries(healpix_info *hpx, int64_t pix, size_t step, pointingarr *out, int *status);
 void neighbors(healpix_info *hpx, int64_t pix, i64stack *result, int *status, char *err);
-void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, int fact,
+void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta_lo,
+                     double theta_hi, const vec3 *bound_cen, double bound_radius, int fact,
                      i64rangeset *pixset, int *status, char *err);
+bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex);
 void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset *pixset,
                    int *status, char *err);
 void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fact,

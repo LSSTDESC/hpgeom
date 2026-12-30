@@ -77,17 +77,14 @@ void i64stack_realloc(i64stack *stack, size_t newsize, int *status, char *err);
 void i64stack_resize(i64stack *stack, size_t newsize, int *status, char *err);
 void i64stack_clear(i64stack *stack);
 i64stack *i64stack_delete(i64stack *stack);
-void i64stack_push(i64stack *stack, int64_t val, int *status, char *err);
+void i64stack_grow(i64stack *stack, int *status, char *err);
 int64_t i64stack_pop(i64stack *stack, int *status, char *err);
-void i64stack_pop_pair(i64stack *stack, int64_t *first, int64_t *second, int *status,
-                       char *err);
+void i64stack_pop_pair_error(int *status, char *err);
 void i64stack_insert(struct i64stack *stack, size_t pos, size_t count, int64_t value,
                      int *status, char *err);
 void i64stack_erase(struct i64stack *stack, size_t pos1, size_t pos2, int *status, char *err);
 
 i64rangeset *i64rangeset_new(int *status, char *err);
-void i64rangeset_append(i64rangeset *rangeset, int64_t v1, int64_t v2, int *status, char *err);
-void i64rangeset_append_single(i64rangeset *rangeset, int64_t v1, int *status, char *err);
 void i64rangeset_clear(i64rangeset *rangeset, int *status, char *err);
 void i64rangeset_append_i64rangeset(i64rangeset *rangeset, i64rangeset *other, int *status,
                                     char *err);
@@ -97,6 +94,55 @@ void i64rangeset_fill_buffer(i64rangeset *rangeset, size_t npix, int64_t *buf);
 void i64rangeset_remove(i64rangeset *rangeset, int64_t v1, int64_t v2, int *status, char *err);
 void i64rangeset_intersect(i64rangeset *rangeset, int64_t v1, int64_t v2, int *status,
                            char *err);
+
+/* These are called for every pixel tested by the queries, and so are inline. */
+
+static inline void i64stack_push(i64stack *stack, int64_t val, int *status, char *err) {
+    *status = 1;
+    // see if we have already filled the available data vector
+    // if so, reallocate to larger storage
+    if (stack->size == stack->allocated_size) {
+        i64stack_grow(stack, status, err);
+        if (!*status) return;
+    }
+
+    stack->data[stack->size++] = val;
+}
+
+static inline void i64stack_pop_pair(i64stack *stack, int64_t *first, int64_t *second,
+                                     int *status, char *err) {
+    *status = 1;
+
+    if (stack->size < 2) {
+        i64stack_pop_pair_error(status, err);
+        return;
+    }
+
+    stack->size -= 2;
+    *first = stack->data[stack->size];
+    *second = stack->data[stack->size + 1];
+}
+
+static inline void i64rangeset_append(i64rangeset *rangeset, int64_t v1, int64_t v2,
+                                      int *status, char *err) {
+    *status = 1;
+
+    if (v2 <= v1) return;
+
+    i64stack *stack = rangeset->stack;
+    if ((stack->size > 0) && (v1 <= stack->data[stack->size - 1])) {
+        if (v2 > stack->data[stack->size - 1]) stack->data[stack->size - 1] = v2;
+    } else {
+        i64stack_push(stack, v1, status, err);
+        if (!*status) return;
+        i64stack_push(stack, v2, status, err);
+    }
+}
+
+static inline void i64rangeset_append_single(i64rangeset *rangeset, int64_t v1, int *status,
+                                             char *err) {
+    i64rangeset_append(rangeset, v1, v1 + 1, status, err);
+}
 
 void vec3_from_pointing(const pointing *p, vec3 *v);
 void pointing_from_vec3(const vec3 *v, pointing *p);
