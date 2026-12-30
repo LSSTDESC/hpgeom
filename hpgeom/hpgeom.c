@@ -753,9 +753,9 @@ static ring_run *sort_runs(ring_run *runs, ring_run *tmp, size_t n) {
 // Returns false if out of memory.
 static bool fill_ring_pixels(healpix_info *hpx, i64rangeset *pixset, int64_t *pix) {
     size_t n_range = pixset->stack->size / 2;
-    ring_run small[2 * SMALL_RUNS];
+    ring_run stack_runs[2 * SMALL_RUNS];
     size_t n = nest_ranges_count_runs(hpx, pixset->stack->data, n_range);
-    ring_run *runs = small;
+    ring_run *runs = stack_runs;
     if (n > SMALL_RUNS) {
         runs = malloc(2 * n * sizeof(ring_run));
         if (runs == NULL) return false;
@@ -766,7 +766,7 @@ static bool fill_ring_pixels(healpix_info *hpx, i64rangeset *pixset, int64_t *pi
         int64_t start = sorted[i].start, size = sorted[i].size;
         for (int64_t j = 0; j < size; j++) *pix++ = start + j;
     }
-    if (runs != small) free(runs);
+    if (runs != stack_runs) free(runs);
     return true;
 }
 
