@@ -54,7 +54,8 @@
 #define M32(a, b) ((int64_t)((uint64_t)(uint32_t)(a) * (uint32_t)(b)))
 
 /* int64<->double for |values| < 2^51; x86 only has instructions for these with AVX512DQ */
-#if (defined(__x86_64__) && !defined(__AVX512DQ__)) || defined(_MSC_VER)
+#if (defined(__x86_64__) && !defined(__AVX512DQ__)) || \
+    (defined(_MSC_VER) && !defined(__clang__))
 AI int64_t ftoi(double x) { return (int64_t)(d2b(vfloor(x) + HPG_MAGIC) - d2b(HPG_MAGIC)); }
 AI double itof(int64_t i) { return b2d((uint64_t)i + d2b(HPG_MAGIC)) - HPG_MAGIC; }
 /* and for any value in [0, 2^63): only the last addition is rounded */

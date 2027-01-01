@@ -72,7 +72,7 @@ HPG_INLINE uint64_t d2b(double d) {
 
 /* floor(x) for |x| < 2^51; there is no instruction for this before SSE4.1 */
 HPG_INLINE double vfloor(double x) {
-#if (defined(__x86_64__) && !defined(__SSE4_1__)) || defined(_MSC_VER)
+#if (defined(__x86_64__) && !defined(__SSE4_1__)) || (defined(_MSC_VER) && !defined(__clang__))
     double t = (x + HPG_MAGIC) - HPG_MAGIC;
     return t - HPG_SELECT(t > x, 1.0, 0.0);
 #else

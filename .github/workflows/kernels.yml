@@ -30,6 +30,10 @@ jobs:
             cc: clang
           - os: macos-15-intel
             cc: clang
+          # The kernels are compiled with clang-cl if it is available, and everything else with
+          # Visual Studio. Without clang-cl there are only the baseline kernels.
+          - os: windows-2022
+            cc: clang-cl
           - os: windows-2022
             cc: msvc
 
@@ -50,17 +54,48 @@ jobs:
       shell: bash
       run: |
         python -m pip install --upgrade pip setuptools
-        if [ "${{ matrix.cc }}" != "msvc" ]; then
+        if [ "${{ matrix.cc }}" == "msvc" ]; then
+            export HPGEOM_CLANG_CL=none
+        elif [ "${{ matrix.cc }}" == "clang-cl" ]; then
+            # This is an error if it is not found.
+            export HPGEOM_CLANG_CL=clang-cl
+        else
             export CC=${{ matrix.cc }}
             $CC --version
         fi
         python -m pip install -v .[test]
-    - name: Show the kernels
+    - name: Check the kernels
       shell: bash
+      env:
+        # Python may be a universal2 build on macos, and then there are only baseline kernels.
+        ONLY_BASELINE: ${{ matrix.cc == 'msvc' || runner.os == 'macOS' }}
       run: |
         cd tests
-        python -c "from hpgeom import _hpgeom; print('Kernels (active, available):', _hpgeom._get_kernels())"
+        python - << 'EOF'
+        import os
+        from hpgeom import _hpgeom
+        from numpy._core._multiarray_umath import __cpu_features__ as cpu
+
+        active, available = _hpgeom._get_kernels()
+        print('Active kernels:', active, 'available:', available)
+        expected = ['baseline']
+        if cpu.get('AVX2'):
+            expected.append('avx2')
+            if all(cpu.get(f'AVX512{name}') for name in ('F', 'DQ', 'VL', 'BW')):
+                expected.append('avx512')
+        print('The cpu supports:', expected)
+        if os.environ['ONLY_BASELINE'] != 'true':
+            assert list(available) == expected
+            assert active == expected[-1]
+        EOF
     - name: Test the kernels
       run: |
         cd tests
         pytest -v test_kernels.py
+    - name: Time the kernels
+      shell: bash
+      run: |
+        only="Array functions.*(angle|vector|nest_to_ring|ring_to_nest)"
+        HPGEOM_KERNELS=baseline python prototype/benchmark.py --only "$only" -o baseline.json
+        python prototype/benchmark.py --only "$only" -o best.json
+        python prototype/benchmark.py --compare baseline.json best.json
