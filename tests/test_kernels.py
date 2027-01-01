@@ -201,6 +201,18 @@ def test_kernels_identical(kernels, nside, restore_kernels):
         assert result.tobytes() == expected[key].tobytes(), key
 
 
+@pytest.mark.thread_unsafe
+@pytest.mark.parametrize("kernels", KERNELS[1:])
+@pytest.mark.parametrize("shape", ["circle", "ellipse", "box", "convex polygon"])
+@pytest.mark.parametrize("order", [3, 10, 20, 26])
+def test_query_kernels_identical(kernels, shape, order, restore_kernels):
+    """Test that all kernels give exactly the same results for queries."""
+    _hpgeom._set_kernels('baseline')
+    expected = _run_queries(shape, order, True)
+    _hpgeom._set_kernels(kernels)
+    np.testing.assert_array_equal(_run_queries(shape, order, True), expected)
+
+
 # These only need to be updated if the kernels are changed on purpose.
 REFERENCE = {
     1: ('14a62db16584', 'ae2f4799c44e'),
@@ -283,15 +295,15 @@ QUERY_REFERENCE = {
     ('ellipse', 26, True): '5284a53dae92',
     ('ellipse', 26, False): '80bbb222b8ba',
     ('box', 3, True): 'e59d1649a7be',
-    ('box', 3, False): 'f7fea0b105e6',
-    ('box', 10, True): '9b30e552c49e',
-    ('box', 10, False): '77502d0f1372',
-    ('box', 11, True): '0facfab47c7d',
-    ('box', 11, False): 'f57bb97a7f67',
-    ('box', 20, True): '718fc09e7343',
-    ('box', 20, False): '93185eaa1c9e',
-    ('box', 26, True): '045e8dd31531',
-    ('box', 26, False): '8f2ba59a2d92',
+    ('box', 3, False): 'b3cdd4382015',
+    ('box', 10, True): '45530dcebf3a',
+    ('box', 10, False): '4f922ce257b2',
+    ('box', 11, True): 'ac5a4e4b0520',
+    ('box', 11, False): '3e80b4ef72d8',
+    ('box', 20, True): 'f5c88821aa08',
+    ('box', 20, False): 'c053e96384dc',
+    ('box', 26, True): 'dfc627f9ef12',
+    ('box', 26, False): '796c2e4e36e7',
     ('convex polygon', 3, True): '0517e35119c0',
     ('convex polygon', 3, False): 'b5ba8caa7886',
     ('convex polygon', 10, True): 'dd499c428c9c',

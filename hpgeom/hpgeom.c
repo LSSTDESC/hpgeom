@@ -4578,6 +4578,7 @@ static struct PyModuleDef hpgeom_module = {PyModuleDef_HEAD_INIT, "_hpgeom", NUL
 
 PyMODINIT_FUNC PyInit__hpgeom(void) {
     import_array();
+    healpix_geom_init();
 
     // This can be used to force one of the kernels, for testing.
     const char *name = getenv("HPGEOM_KERNELS");

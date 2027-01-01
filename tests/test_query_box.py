@@ -13,7 +13,8 @@ import hpgeom
 from utils import match_arrays
 
 
-EPSILON = 2.220446049250313e-16
+# This matches the allowance for rounding in query_box.
+EPSILON = 1e-15
 
 
 def _pos_in_box(lon, lat, lon0, lon1, lat0, lat1):

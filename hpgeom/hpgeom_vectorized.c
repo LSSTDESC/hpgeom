@@ -438,9 +438,105 @@ static void ring_to_nest(int64_t nside, int order, const int64_t *R p, int64_t *
 #define ring_to_nest NULL
 #endif
 
+/* The zone if the pixel is not outside, its center is inside, and it is completely inside;
+   each of these is only used if the previous ones are true. */
+AI int64_t get_zone(int some, int center, int all) {
+    return SEL(some, SEL(center, SEL(all, 3, 2), 1), 0);
+}
+
+static void zone_disks(const zone_disk *disks, int ndisks, const double *R x,
+                       const double *R y, const double *R z, int64_t *R zone, int n) {
+    /* The smallest differences from the limits for any of the disks. */
+    double low[VEC_BLOCK], mid[VEC_BLOCK], high[VEC_BLOCK];
+    for (int i = 0; i < n; i++) low[i] = mid[i] = high[i] = 4.0;
+    for (int d = 0; d < ndisks; d++) {
+        const zone_disk s = disks[d];
+        for (int i = 0; i < n; i++) {
+            double c = x[i] * s.v[0] + y[i] * s.v[1] + z[i] * s.v[2];
+            double a = c - s.outside, b = c - s.center, e = c - s.inside;
+            low[i] = SEL(a < low[i], a, low[i]);
+            mid[i] = SEL(b < mid[i], b, mid[i]);
+            high[i] = SEL(e < high[i], e, high[i]);
+        }
+    }
+    for (int i = 0; i < n; i++) zone[i] = get_zone(low[i] >= 0, mid[i] >= 0, high[i] >= 0);
+}
+
+static void zone_small_disk(const zone_disk *disk, const double *R x, const double *R y,
+                            const double *R z, int64_t *R zone, int n) {
+    const zone_disk s = *disk;
+    for (int i = 0; i < n; i++) {
+        double dx = x[i] - s.v[0], dy = y[i] - s.v[1], dz = z[i] - s.v[2];
+        double c = dx * dx + dy * dy + dz * dz;
+        zone[i] = get_zone(c < s.outside, c <= s.center, c < s.inside);
+    }
+}
+
+/* The angle between unit vectors with this difference, which is accurate for any angle. */
+AI double angle_from_chord(double dx, double dy, double dz) {
+    double c = dx * dx + dy * dy + dz * dz, d = 4.0 - c;
+    return 2.0 * vatan2p(sqrt(c), sqrt(SEL(d > 0, d, 0.0)));
+}
+
+static void zone_ellipse_(const zone_ellipse *ellipse, const double *R x, const double *R y,
+                          const double *R z, int64_t *R zone, int n) {
+    const zone_ellipse s = *ellipse;
+    for (int i = 0; i < n; i++) {
+        double d = angle_from_chord(x[i] - s.f1[0], y[i] - s.f1[1], z[i] - s.f1[2]) +
+                   angle_from_chord(x[i] - s.f2[0], y[i] - s.f2[1], z[i] - s.f2[2]);
+        zone[i] = get_zone(d <= s.outside, d < s.center, d <= s.inside);
+    }
+}
+
+static void zone_box_(const zone_box *box, const double *R x, const double *R y,
+                      const double *R z, int64_t *R zone, int n) {
+    const zone_box s = *box;
+    const double theta0 = s.theta0 - s.epsilon, theta1 = s.theta1 + s.epsilon;
+    for (int i = 0; i < n; i++) {
+        double cx = s.p[1] * z[i] - s.p[2] * y[i];
+        double cy = s.p[2] * x[i] - s.p[0] * z[i];
+        double cz = s.p[0] * y[i] - s.p[1] * x[i];
+        double theta = vatan2p(sqrt(cx * cx + cy * cy + cz * cz),
+                               s.p[0] * x[i] + s.p[1] * y[i] + s.p[2] * z[i]);
+        double lo = theta - s.dr, hi = theta + s.dr;
+        zone[i] =
+            get_zone((hi >= theta0) & (lo <= theta1), (theta >= theta0) & (theta <= theta1),
+                     (lo >= theta0) & (hi <= theta1));
+    }
+    if (s.full_lon) return;
+
+    const double all = s.sindr - s.epsilon, some = -s.sindr - s.epsilon, center = -s.epsilon;
+    for (int i = 0; i < n; i++) {
+        /* These are the sines of the distances to the meridians, positive on the inner side.
+         */
+        double a = s.n0[0] * x[i] + s.n0[1] * y[i] + s.n0[2] * z[i];
+        double b = -(s.n1[0] * x[i] + s.n1[1] * y[i] + s.n1[2] * z[i]);
+        double c = s.m[0] * x[i] + s.m[1] * y[i] + s.m[2] * z[i];
+        /* The box is the intersection or the union of two hemispheres. */
+        double lower = SEL(a < b, a, b), upper = SEL(a < b, b, a);
+        double side = SEL(s.lune_union, upper, lower);
+        int close = s.lune_union | (c >= some);
+        int64_t zone_phi = get_zone((side >= some) & close, side >= center, side >= all);
+        zone[i] = SEL(zone_phi < zone[i], zone_phi, zone[i]);
+    }
+}
+
 extern const hpg_kernels HPG_CONCAT(hpg_kernels_, HPG_KERNELS);
 const hpg_kernels HPG_CONCAT(hpg_kernels_, HPG_KERNELS) = {
-    HPG_STRING(HPG_KERNELS), check_angles,    check_pixels,    check_vectors,
-    angle_to_pixel,          pixel_to_angle,  vector_to_pixel, pixel_to_vector,
-    angle_to_vector,         vector_to_angle, nest_to_ring,    ring_to_nest,
+    HPG_STRING(HPG_KERNELS),
+    check_angles,
+    check_pixels,
+    check_vectors,
+    angle_to_pixel,
+    pixel_to_angle,
+    vector_to_pixel,
+    pixel_to_vector,
+    angle_to_vector,
+    vector_to_angle,
+    nest_to_ring,
+    ring_to_nest,
+    zone_disks,
+    zone_small_disk,
+    zone_ellipse_,
+    zone_box_,
 };

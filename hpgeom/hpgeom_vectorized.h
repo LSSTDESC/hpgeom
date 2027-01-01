@@ -45,6 +45,37 @@ enum { ANGLE_LONLAT_DEG = 0, ANGLE_LONLAT_RAD = 1, ANGLE_THETAPHI = 2 };
 /* Returned by check_angles. */
 enum { ANGLE_BAD = 1, ANGLE_WRAP = 2 };
 
+/*
+ * The shapes for the zone kernels, which are used by the queries.  The zone of a pixel is
+ *   0: the pixel is completely outside of the shape;
+ *   1: the pixel may overlap with the shape, and its center is outside;
+ *   2: the center is inside, but maybe not the complete pixel;
+ *   3: the pixel is completely inside.
+ * These have limits which depend on the size of the pixels.
+ */
+
+/* The zone is given by limits for the dot product with v, or for the square of the distance
+   to v (the chord length) for small circles. */
+typedef struct zone_disk {
+    double v[3];
+    double outside, center, inside;
+} zone_disk;
+
+/* Limits for the sum of the distances to the focal points. */
+typedef struct zone_ellipse {
+    double f1[3], f2[3];
+    double outside, center, inside;
+} zone_ellipse;
+
+/* theta is the angle to the pole p; for the rest see query_box_vec. */
+typedef struct zone_box {
+    double p[3], n0[3], n1[3], m[3];
+    double theta0, theta1;
+    int full_lon, lune_union;
+    /* The radius of the pixels and its sine, and the allowance for rounding. */
+    double dr, sindr, epsilon;
+} zone_box;
+
 typedef struct hpg_kernels {
     const char *name;
     /* ANGLE_BAD if any are out of range or not finite; ANGLE_WRAP if any longitudes have to
@@ -72,6 +103,16 @@ typedef struct hpg_kernels {
     void (*nest_to_ring)(int64_t nside, int order, const int64_t *pix, int64_t *out, int n);
     /* This is NULL if it would be slower than ring2nest(). */
     void (*ring_to_nest)(int64_t nside, int order, const int64_t *pix, int64_t *out, int n);
+
+    /* The lowest zone for any of the disks. */
+    void (*zone_disks)(const zone_disk *disks, int ndisks, const double *x, const double *y,
+                       const double *z, int64_t *zone, int n);
+    void (*zone_small_disk)(const zone_disk *disk, const double *x, const double *y,
+                            const double *z, int64_t *zone, int n);
+    void (*zone_ellipse)(const zone_ellipse *ellipse, const double *x, const double *y,
+                         const double *z, int64_t *zone, int n);
+    void (*zone_box)(const zone_box *box, const double *x, const double *y, const double *z,
+                     int64_t *zone, int n);
 } hpg_kernels;
 
 /* The selected kernels. */

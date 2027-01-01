@@ -67,6 +67,9 @@ typedef struct ring_run {
     int64_t size;
 } ring_run;
 
+/* This has to be called once before any of the queries. */
+void healpix_geom_init(void);
+
 healpix_info healpix_info_from_order(int order, enum Scheme scheme);
 healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme);
 

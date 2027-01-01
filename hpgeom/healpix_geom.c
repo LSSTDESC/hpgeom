@@ -34,6 +34,7 @@
 #include "hpgeom_math.h"
 #include "hpgeom_stack.h"
 #include "hpgeom_utils.h"
+#include "hpgeom_vectorized.h"
 
 static const uint16_t utab[] = {
 #define Z(a) 0x##a##0, 0x##a##1, 0x##a##4, 0x##a##5
@@ -872,6 +873,363 @@ static int push_start_pixels(healpix_info *hpx, const vec3 *cen, double radius, 
     return order;
 }
 
+/*
+ * The largest distance from the center of a pixel to its corners for each order with nest
+ * ordering, and its sine.
+ */
+static double order_pixrad[MAX_ORDER + 1], order_sin_pixrad[MAX_ORDER + 1];
+
+void healpix_geom_init(void) {
+    for (int o = 0; o <= MAX_ORDER; o++) {
+        healpix_info hpx = healpix_info_from_order(o, NEST);
+        order_pixrad[o] = max_pixrad(&hpx);
+        order_sin_pixrad[o] = hpg_sin(order_pixrad[o]);
+    }
+}
+
+/*
+ * Search for the pixels in a shape with nest ordering, one order at a time.
+ *
+ * A depth-first search has to wait for the result of each pixel before it knows which one is
+ * next.  Here blocks of pixels are tested together, without branches.  The pixels at each
+ * order are sorted, and so are the ranges of pixels that are found at each order.
+ *
+ * To limit the memory, more than SEARCH_MAX_SIZE pixels are split into pieces, and the search
+ * of each piece is finished before the next one starts.
+ */
+typedef struct search_shape {
+    /* Set the limits for the pixels at this order. */
+    void (*set_order)(void *shape, int order);
+    /* Get the zones (see hpgeom_vectorized.h) of up to VEC_BLOCK pixels from their centers. */
+    void (*get_zones)(const void *shape, const double *x, const double *y, const double *z,
+                      int64_t *zone, int n);
+    void *shape;
+} search_shape;
+
+/* This starts with an array on the stack, which is enough for small queries. */
+#define SEARCH_LOCAL_SIZE 512
+#define SEARCH_MAX_SIZE 32768
+#define SEARCH_PIECE_SIZE 8192
+
+typedef struct search_array {
+    size_t allocated;
+    int64_t *data;
+    bool on_heap;
+} search_array;
+
+static bool search_reserve(search_array *arr, size_t used, size_t need, int *status,
+                           char *err) {
+    if (need <= arr->allocated) return true;
+    size_t newsize = arr->allocated;
+    while (newsize < need) newsize *= 2;
+    int64_t *newdata =
+        (int64_t *)realloc(arr->on_heap ? arr->data : NULL, newsize * sizeof(int64_t));
+    if (newdata == NULL) {
+        snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+        *status = 0;
+        return false;
+    }
+    if (!arr->on_heap) memcpy(newdata, arr->data, used * sizeof(int64_t));
+    arr->data = newdata;
+    arr->allocated = newsize;
+    arr->on_heap = true;
+    return true;
+}
+
+/* Merge sorted ranges (start, end) into the sorted ranges of the set that start at base; none
+   of them overlap. */
+static void search_merge(i64stack *set, size_t base, const int64_t *ranges, size_t nranges,
+                         int *status, char *err) {
+    if (nranges == 0) return;
+    size_t i = set->size, j = 2 * nranges, k = i + j;
+    i64stack_resize(set, k, status, err);
+    if (!*status) return;
+    int64_t *data = set->data;
+    while (j > 0) {
+        const int64_t *from;
+        if (i > base && data[i - 2] > ranges[j - 2]) {
+            i -= 2;
+            from = &data[i];
+        } else {
+            j -= 2;
+            from = &ranges[j];
+        }
+        k -= 2;
+        data[k + 1] = from[1];
+        data[k] = from[0];
+    }
+}
+
+/* Merge the sorted ranges of the set from base to middle with the ones after that, and join
+   the ranges which touch. */
+static void search_join(i64stack *set, size_t base, size_t middle, int *status, char *err) {
+    size_t nfirst = middle - base, i = 0, j = middle, k = base;
+    int64_t *data = set->data, *first = NULL;
+    if (nfirst > 0 && j < set->size) {
+        /* The output never gets past the second ranges, but it does replace the first ones. */
+        first = (int64_t *)malloc(nfirst * sizeof(int64_t));
+        if (first == NULL) {
+            snprintf(err, ERR_SIZE, "Could not allocate array memory.");
+            *status = 0;
+            return;
+        }
+        memcpy(first, data + base, nfirst * sizeof(int64_t));
+    } else {
+        /* There is nothing to merge. */
+        i = nfirst;
+        j = base;
+    }
+    while (i < nfirst || j < set->size) {
+        const int64_t *from;
+        if (i < nfirst && (j == set->size || first[i] < data[j])) {
+            from = &first[i];
+            i += 2;
+        } else {
+            from = &data[j];
+            j += 2;
+        }
+        int64_t start = from[0], end = from[1];
+        if (k > base && data[k - 1] == start) {
+            data[k - 1] = end;
+        } else {
+            data[k] = start;
+            data[k + 1] = end;
+            k += 2;
+        }
+    }
+    set->size = k;
+    free(first);
+}
+
+/*
+ * Search n sorted pixels at order o, and append the sorted ranges of pixels at the given order
+ * that are in the shape to the set.
+ */
+static void search_levels(const search_shape *shape, int order, int omax, bool inclusive,
+                          int o, const int64_t *pixels, size_t n, i64stack *set, int *status,
+                          char *err) {
+    const hpg_kernels *kernels = hpg_active_kernels;
+    const size_t base = set->size;
+    size_t middle = base;
+    int64_t local[3][SEARCH_LOCAL_SIZE];
+    /* The pixels at this order and the next one, and the ranges which are found. */
+    search_array current = {SEARCH_LOCAL_SIZE, local[0], false};
+    search_array next = {SEARCH_LOCAL_SIZE, local[1], false};
+    search_array found = {SEARCH_LOCAL_SIZE, local[2], false};
+
+    for (; o <= omax && n > 0; o++) {
+        size_t nnext = 0, nfound = 0;
+        /* The lowest zone for which the pixel is found, and is not divided any more. */
+        int zone_found = (o < order) ? 3 : ((inclusive && o == omax) ? 1 : 2);
+        bool divide = (o < order) || (o < omax);
+        int shift = 2 * abs(order - o);
+        /* With o > order, several pixels may be parts of the same one that is wanted: this has
+           the last one, and the number of pixels in next before it. */
+        int64_t parent = -1, parent_found = -1;
+        size_t parent_nnext = 0;
+
+        /* With o > order, the parts of a pixel are kept together, so they can't be split.  If
+           there are parts of several pixels then there is always more than one piece. */
+        if (n > SEARCH_MAX_SIZE &&
+            (o <= order || (pixels[0] >> shift) != (pixels[n - 1] >> shift))) {
+            middle = set->size;
+            for (size_t i = 0, end; i < n; i = end) {
+                end = (n - i < SEARCH_PIECE_SIZE) ? n : i + SEARCH_PIECE_SIZE;
+                if (o > order && end < n) {
+                    int64_t last = pixels[end] >> shift;
+                    while (end > i && (pixels[end - 1] >> shift) == last) end--;
+                    if (end == i) {
+                        while (end < n && (pixels[end] >> shift) == last) end++;
+                    }
+                }
+                search_levels(shape, order, omax, inclusive, o, pixels + i, end - i, set,
+                              status, err);
+                if (!*status) goto cleanup;
+            }
+            break;
+        }
+
+        shape->set_order(shape->shape, o);
+        for (size_t i = 0; i < n; i += VEC_BLOCK) {
+            int m = (n - i < VEC_BLOCK) ? (int)(n - i) : VEC_BLOCK;
+            double x[VEC_BLOCK], y[VEC_BLOCK], z[VEC_BLOCK];
+            int64_t zone[VEC_BLOCK];
+            const int64_t *pix = pixels + i;
+            kernels->pixel_to_vector((int64_t)1 << o, o, 1, pix, x, y, z, m);
+            shape->get_zones(shape->shape, x, y, z, zone, m);
+
+            if (!search_reserve(&next, nnext, nnext + 4 * m, status, err)) goto cleanup;
+            if (!search_reserve(&found, 2 * nfound, 2 * (nfound + m), status, err))
+                goto cleanup;
+            int64_t *pnext = next.data, *pfound = found.data;
+            if (o <= order) {
+                /* Everything is written, but it is only kept if it is counted. */
+                for (int k = 0; k < m; k++) {
+                    bool is_found = (zone[k] >= zone_found);
+                    bool is_divided = divide & !is_found & (zone[k] > 0);
+                    pfound[2 * nfound] = pix[k] << shift;
+                    pfound[2 * nfound + 1] = (pix[k] + 1) << shift;
+                    nfound += is_found;
+                    for (int c = 0; c < 4; c++) pnext[nnext + c] = 4 * pix[k] + c;
+                    nnext += 4 * (size_t)is_divided;
+                }
+            } else {
+                for (int k = 0; k < m; k++) {
+                    int64_t p = pix[k] >> shift;
+                    if (p == parent_found) continue;
+                    if (p != parent) {
+                        parent = p;
+                        parent_nnext = nnext;
+                    }
+                    if (zone[k] >= zone_found) {
+                        /* The other parts do not have to be checked. */
+                        parent_found = p;
+                        nnext = parent_nnext;
+                        pfound[2 * nfound] = p;
+                        pfound[2 * nfound + 1] = p + 1;
+                        nfound++;
+                    } else if (divide && zone[k] > 0) {
+                        for (int c = 0; c < 4; c++) pnext[nnext++] = 4 * pix[k] + c;
+                    }
+                }
+            }
+        }
+        search_merge(set, base, found.data, nfound, status, err);
+        if (!*status) goto cleanup;
+        middle = set->size;
+
+        search_array temp = current;
+        current = next;
+        next = temp;
+        pixels = current.data;
+        n = nnext;
+    }
+    search_join(set, base, middle, status, err);
+
+cleanup:
+    if (current.on_heap) free(current.data);
+    if (next.on_heap) free(next.data);
+    if (found.on_heap) free(found.data);
+}
+
+/*
+ * The shape must be completely within radius of cen, and omax is the highest order that is
+ * tested, which is larger than the order of hpx for most inclusive queries.
+ */
+static void search_nest(healpix_info *hpx, const search_shape *shape, const vec3 *cen,
+                        double radius, int omax, bool inclusive, i64rangeset *pixset,
+                        int *status, char *err) {
+    *status = 1;
+    pixset->stack->size = 0;
+
+    int64_t start_data[24], pixels[12];
+    i64stack start = {0};
+    start.allocated_size = 24;
+    start.data = start_data;
+    int o = push_start_pixels(hpx, cen, radius, &start, status, err);
+    if (!*status) return;
+    size_t n = start.size / 2;
+    /* These are on the stack in reverse order. */
+    for (size_t i = 0; i < n; i++) pixels[i] = start_data[2 * (n - 1 - i)];
+
+    search_levels(shape, hpx->order, omax, inclusive, o, pixels, n, pixset->stack, status,
+                  err);
+}
+
+/* Limits for the pixels at this order which are in a circle. */
+static void disk_set_order(zone_disk *disk, double radius, int order) {
+    double dr = order_pixrad[order];
+    /* Outside of [-1, 1] these are true or false for every pixel, including the ones at the
+       center and at the antipode. */
+    disk->outside = (radius + dr >= HPG_PI) ? -2.0 : hpg_cos(radius + dr);
+    disk->inside = (radius - dr <= 0.0) ? 2.0 : hpg_cos(radius - dr);
+}
+
+typedef struct search_circle {
+    zone_disk disk;
+    double radius;
+    bool small;
+} search_circle;
+
+static void circle_set_order(void *shape, int order) {
+    search_circle *circle = (search_circle *)shape;
+    double radius = circle->radius, dr = order_pixrad[order];
+    if (circle->small) {
+        circle->disk.outside = chord2_from_angle(radius + dr);
+        circle->disk.inside = (radius - dr <= 0.0) ? 0.0 : chord2_from_angle(radius - dr);
+    } else {
+        disk_set_order(&circle->disk, radius, order);
+    }
+}
+
+static void circle_get_zones(const void *shape, const double *x, const double *y,
+                             const double *z, int64_t *zone, int n) {
+    const search_circle *circle = (const search_circle *)shape;
+    if (circle->small)
+        hpg_active_kernels->zone_small_disk(&circle->disk, x, y, z, zone, n);
+    else
+        hpg_active_kernels->zone_disks(&circle->disk, 1, x, y, z, zone, n);
+}
+
+/* The intersection of several disks.  With more disks than this it is faster to skip the ones
+   that contain all of the parent pixel, as in query_multidisc. */
+#define SEARCH_MAX_DISKS 40
+
+typedef struct search_disks {
+    zone_disk disks[SEARCH_MAX_DISKS];
+    const double *radius;
+    int ndisks;
+} search_disks;
+
+static void disks_set_order(void *shape, int order) {
+    search_disks *s = (search_disks *)shape;
+    for (int i = 0; i < s->ndisks; i++) {
+        zone_disk *disk = &s->disks[i];
+        if (s->radius[i] == HPG_HALFPI) {
+            disk->outside = -order_sin_pixrad[order];
+            disk->inside = order_sin_pixrad[order];
+        } else {
+            disk_set_order(disk, s->radius[i], order);
+        }
+        /* Allow for the rounding of the cosine, so that no pixels are missed. */
+        if (s->radius[i] + order_pixrad[order] < SMALL_RADIUS) disk->outside -= 1e-15;
+    }
+}
+
+static void disks_get_zones(const void *shape, const double *x, const double *y,
+                            const double *z, int64_t *zone, int n) {
+    const search_disks *s = (const search_disks *)shape;
+    hpg_active_kernels->zone_disks(s->disks, s->ndisks, x, y, z, zone, n);
+}
+
+typedef struct search_ellipse {
+    zone_ellipse ellipse;
+    double semi_major;
+} search_ellipse;
+
+static void ellipse_set_order(void *shape, int order) {
+    search_ellipse *s = (search_ellipse *)shape;
+    s->ellipse.outside = 2 * s->semi_major + 2 * order_pixrad[order];
+    s->ellipse.inside = 2 * s->semi_major - 2 * order_pixrad[order];
+}
+
+static void ellipse_get_zones(const void *shape, const double *x, const double *y,
+                              const double *z, int64_t *zone, int n) {
+    hpg_active_kernels->zone_ellipse(&((const search_ellipse *)shape)->ellipse, x, y, z, zone,
+                                     n);
+}
+
+static void box_set_order(void *shape, int order) {
+    zone_box *box = (zone_box *)shape;
+    box->dr = order_pixrad[order];
+    box->sindr = order_sin_pixrad[order];
+}
+
+static void box_get_zones(const void *shape, const double *x, const double *y, const double *z,
+                          int64_t *zone, int n) {
+    hpg_active_kernels->zone_box((const zone_box *)shape, x, y, z, zone, n);
+}
+
 void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radius, int fact,
                 i64rangeset *pixset, int *status, char *err) {
     bool inclusive = (fact != 0);
@@ -908,7 +1266,8 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
 
         double z0 = hpg_cos(ptg_theta);
         double sth0 = hpg_sin(ptg_theta);
-        double xa = 1.0 / sqrt((1 - z0) * (1 + z0));
+        // The sine of HPG_PI is not zero, but this is the south pole.
+        double xa = 1.0 / ((ptg_theta == HPG_PI) ? 0.0 : sth0);
 
         disk_limit disk = {z0, sth0, ptg_phi,
                            small ? chord2_from_angle(rsmall) : hpg_cos(rsmall), small};
@@ -1012,85 +1371,27 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
             if (!*status) goto cleanup_ring;
         }
     cleanup_ring:;
-    } else {  // schema == NEST
-        i64stack *stk = NULL;
+    } else {                     // scheme == NEST
         if (radius >= HPG_PI) {  // disk covers the whole sphere
             i64rangeset_append(pixset, 0, hpx->npix, status, err);
             return;
         }
 
-        int oplus = 0;
-        if (inclusive) {
-            oplus = ilog2(fact);
-        }
-        int omax = hpx->order + oplus;  // the order up to which we test
-
-        // Statically define the array of bases because it's not large.
-        double ptg_z = hpg_cos(ptg_theta);
-        struct healpix_info base[MAX_ORDER + 1];
-        double crpdr[MAX_ORDER + 1], crmdr[MAX_ORDER + 1];
-        double cosrad = hpg_cos(radius);
-        bool small = (radius < SMALL_RADIUS);
-        double ptg_sth = hpg_sin(ptg_theta);
-        double chord2 = chord2_from_angle(radius);
-        double chord2pdr[MAX_ORDER + 1], chord2mdr[MAX_ORDER + 1];
-        stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-        if (!*status) goto cleanup_nest;
+        int omax =
+            hpx->order + (inclusive ? ilog2(fact) : 0);  // the order up to which we test
         pointing ptg = {ptg_theta, ptg_phi};
         vec3 cen;
         vec3_from_pointing(&ptg, &cen);
-        double extent = radius;
-        if (inclusive) {
-            healpix_info hpxmax = healpix_info_from_order(omax, NEST);
-            extent += max_pixrad(&hpxmax);
-        }
-        int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
-        if (!*status) goto cleanup_nest;
+        // The sine of HPG_PI is not zero, but this is the south pole, and rings of pixels that
+        // are centered on it have to be either inside or outside.
+        if (ptg_theta == HPG_PI) cen.x = cen.y = 0.0;
 
-        for (int o = ostart; o <= omax; o++) {
-            base[o] = healpix_info_from_order(o, NEST);
-            double dr = max_pixrad(&base[o]);  // safety distance
-            chord2pdr[o] = chord2_from_angle(radius + dr);
-            chord2mdr[o] = ((radius - dr) < 0.) ? 0.0 : chord2_from_angle(radius - dr);
-            // Below -1 so that a pixel center at the antipode is never rejected.
-            crpdr[o] = ((radius + dr) >= HPG_PI) ? -2.0 : hpg_cos(radius + dr);
-            crmdr[o] = ((radius - dr) < 0.) ? 1.0 : hpg_cos(radius - dr);
-        }
-
-        int stacktop = 0;  // a place to save a stack position
-        while (stk->size > 0) {
-            // pop current pixel number and order from the stack
-            int64_t pix, temp;
-            i64stack_pop_pair(stk, &pix, &temp, status, err);
-            if (!*status) goto cleanup_nest;
-            int o = (int)temp;
-
-            double pix_z, pix_phi;
-            if (small) {
-                double pix_sth;
-                pix2zsphi(&base[o], pix, &pix_z, &pix_sth, &pix_phi);
-                double c2 = chord2_zsphi(ptg_z, ptg_sth, ptg_phi, pix_z, pix_sth, pix_phi);
-                if (c2 < chord2pdr[o]) {
-                    int zone = (c2 > chord2) ? 1 : ((c2 >= chord2mdr[o]) ? 2 : 3);
-                    check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive,
-                                     &stacktop, status, err);
-                    if (!*status) goto cleanup_nest;
-                }
-                continue;
-            }
-            pix2zphi(&base[o], pix, &pix_z, &pix_phi);
-            // cosine of angular distance between pixel center and disk center
-            double cangdist = cosdist_zphi(ptg_z, ptg_phi, pix_z, pix_phi);
-
-            if (cangdist > crpdr[o]) {
-                int zone = (cangdist < cosrad) ? 1 : ((cangdist <= crmdr[o]) ? 2 : 3);
-                check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive,
-                                 &stacktop, status, err);
-                if (!*status) goto cleanup_nest;
-            }
-        }
-    cleanup_nest:
-        if (stk != NULL) i64stack_delete(stk);
+        search_circle circle = {{{cen.x, cen.y, cen.z}, 0.0, 0.0, 0.0}, radius, false};
+        circle.small = (radius < SMALL_RADIUS);
+        circle.disk.center = circle.small ? chord2_from_angle(radius) : hpg_cos(radius);
+        search_shape shape = {circle_set_order, circle_get_zones, &circle};
+        double extent = radius + (inclusive ? order_pixrad[omax] : 0.0);
+        search_nest(hpx, &shape, &cen, extent, omax, inclusive, pixset, status, err);
     }
 }
 
@@ -1316,6 +1617,23 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
     size_t nv = norm->size;
     // this does not alter the storage
     pixset->stack->size = 0;
+
+    if (hpx->scheme == NEST && nv <= SEARCH_MAX_DISKS) {
+        int omax = hpx->order + (inclusive ? ilog2(fact) : 0);
+        search_disks disks;
+        disks.radius = rad;
+        disks.ndisks = (int)nv;
+        for (size_t i = 0; i < nv; i++) {
+            zone_disk disk = {
+                {norm->data[i].x, norm->data[i].y, norm->data[i].z}, 0.0, 0.0, 0.0};
+            disk.center = hpg_cos(rad[i]);
+            disks.disks[i] = disk;
+        }
+        search_shape shape = {disks_set_order, disks_get_zones, &disks};
+        double extent = bound_radius + (inclusive ? order_pixrad[omax] : 0.0);
+        search_nest(hpx, &shape, bound_cen, extent, omax, inclusive, pixset, status, err);
+        return;
+    }
 
     if (hpx->scheme == RING) {
         dblarr *z0 = NULL, *xa = NULL, *cosrbig = NULL;
@@ -2316,8 +2634,6 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
         return;
     }
 
-    i64stack *stk = NULL;
-
     bool inclusive = (fact != 0);
     // this does not alter the storage
     pixset->stack->size = 0;
@@ -2337,7 +2653,6 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
       add up to less than 2*semi_major.
     */
     vec3 f1vec, f2vec;
-    pointing f1ptg, f2ptg;
 
     double cos_alpha = hpg_cos(alpha);
     double sin_alpha = hpg_sin(alpha);
@@ -2372,80 +2687,29 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
     f1vec.z = cos_gamma * cos_theta - cos_alpha * sin_gamma * sin_theta;
     f2vec.z = cos_gamma * cos_theta + cos_alpha * sin_gamma * sin_theta;
 
-    pointing_from_vec3(&f1vec, &f1ptg);
-    pointing_from_vec3(&f2vec, &f2ptg);
-
     if (semi_minor >= HPG_PI) {  // disk covers the whole sphere
         i64rangeset_append(pixset, 0, hpx->npix, status, err);
-        goto cleanup;
+        return;
     }
 
-    int oplus = 0;
-    if (inclusive) {
-        oplus = ilog2(fact);
-    }
-    int omax = hpx->order + oplus;  // the order up to which we test
-
-    // Statically define the array of bases because it's not large.
-    struct healpix_info base[MAX_ORDER + 1];
-
-    bool small = (semi_major < SMALL_RADIUS);
-    double f1sth = hpg_sin(f1ptg.theta), f2sth = hpg_sin(f2ptg.theta);
-
-    double dr[MAX_ORDER + 1];
-    double dmdr[MAX_ORDER + 1];
-    double dpdr[MAX_ORDER + 1];
-    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-    if (!*status) goto cleanup;
+    int omax = hpx->order + (inclusive ? ilog2(fact) : 0);  // the order up to which we test
+    search_ellipse ellipse = {
+        {{f1vec.x, f1vec.y, f1vec.z}, {f2vec.x, f2vec.y, f2vec.z}, 0.0, 0.0, 0.0}, semi_major};
+    ellipse.ellipse.center = 2 * semi_major;
+    search_shape shape = {ellipse_set_order, ellipse_get_zones, &ellipse};
     pointing ptg = {ptg_theta, ptg_phi};
     vec3 cen;
     vec3_from_pointing(&ptg, &cen);
-    double extent = semi_major;
-    if (inclusive) {
-        healpix_info hpxmax = healpix_info_from_order(omax, NEST);
-        extent += max_pixrad(&hpxmax);
-    }
-    int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
-    if (!*status) goto cleanup;
-
-    for (int o = ostart; o <= omax; o++) {
-        base[o] = healpix_info_from_order(o, NEST);
-        dr[o] = max_pixrad(&base[o]);  // safety distance
-        dmdr[o] = 2 * semi_major - 2 * dr[o];
-        dpdr[o] = 2 * semi_major + 2 * dr[o];
-    }
-
-    int stacktop = 0;  // a place to save a stack position
-    while (stk->size > 0) {
-        // pop current pixel number and order from the stack
-        int64_t pix, temp;
-        i64stack_pop_pair(stk, &pix, &temp, status, err);
-        if (!*status) goto cleanup;
-        int o = (int)temp;
-
-        double pix_z, pix_phi, d;
-        if (small) {
-            double pix_sth;
-            pix2zsphi(&base[o], pix, &pix_z, &pix_sth, &pix_phi);
-            double c1 = chord2_zsphi(f1vec.z, f1sth, f1ptg.phi, pix_z, pix_sth, pix_phi);
-            double c2 = chord2_zsphi(f2vec.z, f2sth, f2ptg.phi, pix_z, pix_sth, pix_phi);
-            d = 2.0 * hpg_asin(dblmin(0.5 * sqrt(c1), 1.0)) +
-                2.0 * hpg_asin(dblmin(0.5 * sqrt(c2), 1.0));
-        } else {
-            pix2zphi(&base[o], pix, &pix_z, &pix_phi);
-            d = hpg_acos(cosdist_zphi(f1vec.z, f1ptg.phi, pix_z, pix_phi)) +
-                hpg_acos(cosdist_zphi(f2vec.z, f2ptg.phi, pix_z, pix_phi));
-        }
-        if (d <= dpdr[o]) {
-            int zone = (d >= 2 * semi_major) ? 1 : ((d > dmdr[o]) ? 2 : 3);
-            check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive, &stacktop,
-                             status, err);
-            if (!*status) goto cleanup;
-        }
-    }
-cleanup:
-    if (stk != NULL) i64stack_delete(stk);
+    double extent = semi_major + (inclusive ? order_pixrad[omax] : 0.0);
+    search_nest(hpx, &shape, &cen, extent, omax, inclusive, pixset, status, err);
 }
+
+/*
+ * Boxes include their edges, and so pixels with their centers on an edge must be found.  This
+ * allows for rounding of the edges and of the pixel centers (it is much smaller than the
+ * smallest pixels, which are 2e-9).
+ */
+#define BOX_EPSILON 1e-15
 
 void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, double ptg_theta1,
                    const double n0[3], const double n1[3], const double m[3], bool lune_union,
@@ -2457,14 +2721,12 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
         return;
     }
 
-    i64stack *stk = NULL;
-
     bool inclusive = (fact != 0);
     // this does not alter the storage
     pixset->stack->size = 0;
 
     // First check if we have an empty box
-    if (ptg_theta0 >= ptg_theta1) goto cleanup;
+    if (ptg_theta0 >= ptg_theta1) return;
 
     // The longitude range [phi0 -> phi1] (increasing phi, possibly wrapping
     // through zero) is a lune bounded by two meridian great circles with
@@ -2475,24 +2737,20 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     // If the lune width is <= pi the box is (a >= 0) AND (b >= 0);
     // if the width is > pi it is (a >= 0) OR (b >= 0).
 
-    int oplus = 0;
-    if (inclusive) {
-        oplus = ilog2(fact);
-    }
-    int omax = hpx->order + oplus;  // the order up to which we test
+    int omax = hpx->order + (inclusive ? ilog2(fact) : 0);  // the order up to which we test
+    zone_box box = {{p[0], p[1], p[2]},
+                    {n0[0], n0[1], n0[2]},
+                    {n1[0], n1[1], n1[2]},
+                    {m[0], m[1], m[2]},
+                    ptg_theta0,
+                    ptg_theta1,
+                    full_lon,
+                    lune_union,
+                    0.0,
+                    0.0,
+                    BOX_EPSILON};
+    search_shape shape = {box_set_order, box_get_zones, &box};
 
-    // Statically define the array of bases because it's not large.
-    struct healpix_info base[MAX_ORDER + 1];
-    double dr[MAX_ORDER + 1];
-    double sdr[MAX_ORDER + 1];
-    // Limits on the cosine of the colatitude for which a pixel is certainly outside or
-    // inside the colatitude range.  These have a margin for rounding, and the exact
-    // (and slower) test is only necessary for pixels between these limits.
-    const double margin = 1e-14;
-    double cos_out0[MAX_ORDER + 1], cos_out1[MAX_ORDER + 1];
-    double cos_in0[MAX_ORDER + 1], cos_in1[MAX_ORDER + 1];
-    stk = i64stack_new(2 * (12 + 3 * omax), status, err);
-    if (!*status) goto cleanup;
     // The center of the box, and an upper limit on the distance to anywhere in it, by moving
     // along the central parallel and then along a meridian.
     double thetam = 0.5 * (ptg_theta0 + ptg_theta1);
@@ -2500,119 +2758,8 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     vec3 cen = {sm * m[0] + cm * p[0], sm * m[1] + cm * p[1], sm * m[2] + cm * p[2]};
     double extent =
         (full_lon || lune_union) ? HPG_PI : 0.5 * (ptg_theta1 - ptg_theta0) + sm * half_width;
-    if (inclusive) {
-        healpix_info hpxmax = healpix_info_from_order(omax, NEST);
-        extent += 4.0 * max_pixrad(&hpxmax);
-    }
-    int ostart = push_start_pixels(hpx, &cen, extent, stk, status, err);
-    if (!*status) goto cleanup;
-
-    for (int o = ostart; o <= omax; o++) {
-        base[o] = healpix_info_from_order(o, NEST);
-        dr[o] = max_pixrad(&base[o]);  // safety distance
-        sdr[o] = hpg_sin(dr[o]);       // dr[o] < pi/2 always
-
-        double lo = ptg_theta0 - dr[o], hi = ptg_theta1 + dr[o];
-        cos_out0[o] = (lo > 0.0) ? hpg_cos(lo) + margin : 2.0;
-        cos_out1[o] = (hi < HPG_PI) ? hpg_cos(hi) - margin : -2.0;
-        lo = ptg_theta0 + dr[o];
-        hi = ptg_theta1 - dr[o];
-        cos_in0[o] = (lo < hi) ? hpg_cos(lo) - margin : -2.0;
-        cos_in1[o] = (lo < hi) ? hpg_cos(hi) + margin : 2.0;
-    }
-
-    int stacktop = 0;  // a place to save a stack position
-    while (stk->size > 0) {
-        // pop current pixel number and order from the stack
-        int64_t pix, temp;
-        i64stack_pop_pair(stk, &pix, &temp, status, err);
-        if (!*status) goto cleanup;
-        int o = (int)temp;
-
-        /* Short note on the "zone":
-           zone = 0: pixel lies completely outside the queried shape
-           1: pixel may overlap with the shape, pixel center is outside
-           2: pixel center is inside the shape, but maybe not the complete pixel
-           3: pixel lies completely inside the shape */
-
-        // The following code handles rotated frames by moving the pole.
-        vec3 pv = pix2vec_inline(&base[o], pix);
-        double v[3] = {pv.x, pv.y, pv.z};
-
-        int zone_theta = 0, zone_phi = 0;
-
-        double cos_theta = p[0] * v[0] + p[1] * v[1] + p[2] * v[2];
-        if (cos_theta > cos_out0[o] || cos_theta < cos_out1[o]) continue;
-        if (cos_theta < cos_in0[o] && cos_theta > cos_in1[o]) {
-            zone_theta = 3;
-        } else {
-            /* Colatitude relative to the box pole p. */
-            double cx = p[1] * v[2] - p[2] * v[1];
-            double cy = p[2] * v[0] - p[0] * v[2];
-            double cz = p[0] * v[1] - p[1] * v[0];
-            double pix_theta = hpg_atan2(sqrt(cx * cx + cy * cy + cz * cz), cos_theta);
-
-            /* Check in the colatitude (theta) direction */
-            /* Note that the Box shape is inclusive of boundaries. */
-            double tmdr = pix_theta - dr[o], tpdr = pix_theta + dr[o];
-            if (tpdr >= (ptg_theta0 - HPG_EPSILON) && tmdr <= (ptg_theta1 + HPG_EPSILON)) {
-                // Check if completely inside
-                if (tmdr >= (ptg_theta0 - HPG_EPSILON) && tpdr <= (ptg_theta1 + HPG_EPSILON)) {
-                    zone_theta = 3;
-                } else if (pix_theta >= (ptg_theta0 - HPG_EPSILON) &&
-                           pix_theta <= (ptg_theta1 + HPG_EPSILON)) {
-                    zone_theta = 2;
-                } else {
-                    zone_theta = 1;
-                }
-            }
-        }
-
-        /* Check in the longitude (phi) direction using the lune */
-        if (full_lon) {  // This has the full longitude range, always zone 3.
-            zone_phi = 3;
-        } else if (zone_theta > 0) {
-            double a = n0[0] * v[0] + n0[1] * v[1] + n0[2] * v[2];
-            double b = -(n1[0] * v[0] + n1[1] * v[1] + n1[2] * v[2]);
-
-            /* Note that the Box shape is inclusive of boundaries. */
-            double full_lim = sdr[o] - HPG_EPSILON;  // whole pixel on inside of a meridian
-            double out_lim = -sdr[o] - HPG_EPSILON;  // whole pixel on outside of a meridian
-            if (!lune_union) {
-                // Intersection of two hemispheres.
-                double c = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
-                if (a < out_lim || b < out_lim || c < out_lim) {
-                    zone_phi = 0;
-                } else if (a >= full_lim && b >= full_lim) {
-                    zone_phi = 3;
-                } else if (a >= -HPG_EPSILON && b >= -HPG_EPSILON) {
-                    zone_phi = 2;
-                } else {
-                    zone_phi = 1;
-                }
-            } else {
-                // Union of two hemispheres.
-                if (a >= full_lim || b >= full_lim) {
-                    zone_phi = 3;
-                } else if (a < out_lim && b < out_lim) {
-                    zone_phi = 0;
-                } else if (a >= -HPG_EPSILON || b >= -HPG_EPSILON) {
-                    zone_phi = 2;
-                } else {
-                    zone_phi = 1;
-                }
-            }
-        }
-
-        int zone = intmin(zone_theta, zone_phi);
-        if (zone > 0) {
-            check_pixel_nest(o, hpx->order, omax, zone, pixset, pix, stk, inclusive, &stacktop,
-                             status, err);
-            if (!*status) goto cleanup;
-        }
-    }
-cleanup:
-    if (stk != NULL) i64stack_delete(stk);
+    if (inclusive) extent += 4.0 * order_pixrad[omax];
+    search_nest(hpx, &shape, &cen, extent, omax, inclusive, pixset, status, err);
 }
 
 void get_ring_info2(healpix_info *hpx, int64_t ring, int64_t *startpix, int64_t *ringpix,
