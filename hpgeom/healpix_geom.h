@@ -134,8 +134,10 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
                      double theta_hi, const vec3 *bound_cen, double bound_radius, int fact,
                      i64rangeset *pixset, int *status, char *err);
 bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex);
+/* With ring ordering, used_nest is set if the pixels have to be converted from nest to ring.
+ */
 void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset *pixset,
-                   int *status, char *err);
+                   bool *used_nest, int *status, char *err);
 void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fact,
                                     i64rangeset *pixset, int *status, char *err);
 

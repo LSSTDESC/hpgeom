@@ -1696,7 +1696,8 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
                 if (fct > 1) {
                     cpix->data[counter] = ang2pix(hpx, pnt.theta, pnt.phi);
                 }
-                xa->data[counter] = 1.0 / sqrt((1 - cth) * (1 + cth));
+                // An edge along the equator includes the pixels there, in spite of rounding.
+                xa->data[counter] = 1.0 / ((disk.sth < 1e-15) ? 0.0 : disk.sth);
                 ptg->data[counter].theta = pnt.theta;
                 ptg->data[counter].phi = pnt.phi;
                 counter++;
@@ -2479,8 +2480,9 @@ bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex) {
 }
 
 void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset *pixset,
-                   int *status, char *err) {
+                   bool *used_nest, int *status, char *err) {
     *status = 1;
+    *used_nest = false;
 
     bool inclusive = (fact != 0);
     size_t nv = vertex->size;
@@ -2608,8 +2610,15 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
         bounding_cap(vv->data, nv, &bound_cen, &bound_radius);
     }
 
-    query_multidisc(hpx, normal, rad, theta_lo, theta_hi, &bound_cen, bound_radius, fact,
-                    pixset, status, err);
+    // An inclusive search with ring ordering checks many pixels along the edges that are
+    // nearly parallel to the rings, and so the nest search is faster even with the conversion.
+    healpix_info search_hpx = *hpx;
+    if (hpx->scheme == RING && inclusive && hpx->order >= 0 && (fact & (fact - 1)) == 0) {
+        search_hpx = healpix_info_from_nside(hpx->nside, NEST);
+        *used_nest = true;
+    }
+    query_multidisc(&search_hpx, normal, rad, theta_lo, theta_hi, &bound_cen, bound_radius,
+                    fact, pixset, status, err);
 
 cleanup:
     if (vv != NULL) vec3arr_delete(vv);

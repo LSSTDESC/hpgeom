@@ -1,4 +1,6 @@
 """Tests for the nest search that is shared by circles, ellipses, boxes and convex polygons."""
+import warnings
+
 import numpy as np
 import pytest
 
@@ -206,3 +208,65 @@ def test_large_fact(nside, fact):
     fewer = hpgeom.query_circle(nside, 10., 20., 30., inclusive=True, fact=4)
     assert np.all(np.isin(exact, pixels))
     assert np.all(np.isin(pixels, fewer))
+
+
+@pytest.mark.parametrize("nside", [2**4, 2**10, 2**17, 2**25])
+@pytest.mark.parametrize("nvert", [4, 40, 64])
+def test_polygon_ring_inclusive(nside, nvert):
+    """Test that inclusive polygons are the same with nest and ring ordering."""
+    rng = np.random.RandomState(nvert)
+    radius = 5.*hpgeom.nside_to_resolution(nside)
+    for lat in (90., -89.999, 0., 41.8, *rng.uniform(-90., 90., size=10)):
+        vertices = _polygon(rng.uniform(0., 360.), lat, radius, nvert)
+        for fact in (1, 4):
+            kwargs = {'inclusive': True, 'fact': fact}
+            pixels = hpgeom.query_polygon_vec(nside, vertices, **kwargs)
+            with warnings.catch_warnings():
+                # There is only a warning for non-convex polygons.
+                warnings.simplefilter("error")
+                pixels_ring = hpgeom.query_polygon_vec(nside, vertices, nest=False, **kwargs)
+            np.testing.assert_array_equal(
+                pixels_ring, np.sort(hpgeom.nest_to_ring(nside, pixels)),
+            )
+
+
+@pytest.mark.parametrize("nside,fact", [(1000, 4), (1024, 3)])
+def test_polygon_ring_inclusive_other(nside, fact):
+    """Test inclusive polygons that can only be done with ring ordering."""
+    lon, lat = np.array([10., 12., 12., 10.]), np.array([20., 20., 21., 21.])
+    exact = hpgeom.query_polygon(nside, lon, lat, nest=False)
+    pixels = hpgeom.query_polygon(nside, lon, lat, nest=False, inclusive=True, fact=fact)
+    boundary = hpgeom.boundaries(nside, pixels, step=8, nest=False)
+    depth = np.max([_edge_distance(_vec(lon, lat), boundary[0][:, i], boundary[1][:, i])
+                    for i in range(32)], axis=0)
+    assert np.all(np.isin(exact, pixels))
+    assert np.mean(depth > 0.) > 0.95
+
+
+@pytest.mark.parametrize("nest", [True, False])
+@pytest.mark.parametrize("pole", [-1., 1.])
+def test_polygon_near_equator(nest, pole):
+    """Test polygons with an edge that is tilted very slightly from the equator."""
+    rng = np.random.RandomState(54321)
+    for _ in range(100):
+        nside = 2**rng.randint(3, 9)
+        lon, width = rng.uniform(0., 300.), rng.uniform(20., 60.)
+        tilt = np.degrees(10**rng.uniform(-10., -7.))
+        pixels = hpgeom.query_polygon(
+            nside,
+            [lon, lon + width, lon + width, lon],
+            pole*np.array([-tilt, tilt, 20., 20.]),
+            nest=nest,
+        )
+        equator = np.arange(hpgeom.nside_to_npixel(nside)//2 - 2*nside,
+                            hpgeom.nside_to_npixel(nside)//2 + 2*nside)
+        x = hpgeom.pixel_to_angle(nside, equator, nest=False)[0] - lon
+        use = (x > 1e-6) & (x < width - 1e-6)
+        equator, x = equator[use], x[use]
+        if nest:
+            equator = hpgeom.ring_to_nest(nside, equator)
+        # This is the edge of a great circle near the equator.
+        edge = np.radians(tilt)*np.sin(np.radians(x - width/2.))/np.sin(np.radians(width/2.))
+        inside = np.isin(equator, pixels)
+        assert np.all(inside[edge < -2e-15])
+        assert not np.any(inside[edge > 2e-15])

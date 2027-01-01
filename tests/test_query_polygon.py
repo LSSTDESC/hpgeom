@@ -141,7 +141,12 @@ def test_query_polygon_ring(nside_delta, shape, lon_ref, lat_ref):
     # Test forward, inclusive
     pixels_hpgeom = hpgeom.query_polygon(nside, lon, lat, inclusive=True, nest=False)
     vec = hpgeom.angle_to_vector(lon, lat, lonlat=True)
-    pixels_healpy = hp.query_polygon(nside, vec, nest=False, inclusive=True)
+    if nside & (nside - 1):
+        pixels_healpy = hp.query_polygon(nside, vec, nest=False, inclusive=True)
+    else:
+        # The nest search is used for these.
+        pixels_healpy = hp.query_polygon(nside, vec, nest=True, inclusive=True)
+        pixels_healpy = np.sort(hpgeom.nest_to_ring(nside, pixels_healpy))
 
     np.testing.assert_array_equal(pixels_hpgeom, pixels_healpy)
 

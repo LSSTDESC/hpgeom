@@ -1295,15 +1295,17 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
 
     int convert_back_to_ring = 0;
     int warn_nonconvex = 0;
+    bool used_nest = false;
 
     NPY_BEGIN_ALLOW_THREADS
 
     if (scheme == RING && polygon_needs_nest(&hpx, vertices)) {
         convert_back_to_ring = 1;
         healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
-        query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+        query_polygon(&hpx2, vertices, fact, pixset, &used_nest, &status, err);
     } else {
-        query_polygon(&hpx, vertices, fact, pixset, &status, err);
+        query_polygon(&hpx, vertices, fact, pixset, &used_nest, &status, err);
+        convert_back_to_ring = used_nest;
     }
 
     if ((scheme == RING) && (!status) && (strstr(err, "require nest") != NULL)) {
@@ -1315,7 +1317,7 @@ static PyObject *query_polygon_meth(PyObject *dummy, PyObject *args, PyObject *k
             warn_nonconvex = 1;
             healpix_info hpx2 = healpix_info_from_nside(nside, NEST);
             status = 1;
-            query_polygon(&hpx2, vertices, fact, pixset, &status, err);
+            query_polygon(&hpx2, vertices, fact, pixset, &used_nest, &status, err);
         }
     }
 
