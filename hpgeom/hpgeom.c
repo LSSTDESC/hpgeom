@@ -27,6 +27,7 @@
 
 #include "thread_compat.h"
 #include "healpix_geom.h"
+#include "hpgeom_math.h"
 #include "hpgeom_stack.h"
 #include "hpgeom_utils.h"
 #include "hpgeom_vectorized.h"
@@ -1731,10 +1732,10 @@ static PyObject *query_box_meth(PyObject *dummy, PyObject *args, PyObject *kwarg
         NPY_BEGIN_ALLOW_THREADS
 
         double p[3] = {0.0, 0.0, 1.0};
-        double n0[3] = {-sin(phi0), cos(phi0), 0.0};
-        double n1[3] = {-sin(phi1), cos(phi1), 0.0};
+        double n0[3] = {-hpg_sin(phi0), hpg_cos(phi0), 0.0};
+        double n1[3] = {-hpg_sin(phi1), hpg_cos(phi1), 0.0};
         double phim = phi0 + 0.5 * fmodulo(phi1 - phi0, HPG_TWO_PI);
-        double m[3] = {cos(phim), sin(phim), 0.0};
+        double m[3] = {hpg_cos(phim), hpg_sin(phim), 0.0};
         bool lune_union = (fmodulo(phi1 - phi0, HPG_TWO_PI) > HPG_PI);
 
         // Handle rotation if necessary.
@@ -4373,6 +4374,112 @@ fail:
     return NULL;
 }
 
+PyDoc_STRVAR(thetaphi_to_vector_doc,
+             "_thetaphi_to_vector(theta, phi)\n"
+             "--\n\n"
+             "Convert one-dimensional arrays of co-latitude/longitude (in radians) to unit\n"
+             "vectors. There are no checks that theta is in range.\n"
+             "\n"
+             "Returns\n"
+             "-------\n"
+             "vec : `np.ndarray` (3, N)\n");
+
+static PyObject *thetaphi_to_vector_meth(PyObject *dummy, PyObject *args) {
+    PyObject *theta_obj = NULL, *phi_obj = NULL;
+    PyArrayObject *theta_arr = NULL, *phi_arr = NULL, *vec_arr = NULL;
+
+    if (!PyArg_ParseTuple(args, "OO", &theta_obj, &phi_obj)) return NULL;
+    theta_arr =
+        (PyArrayObject *)PyArray_FROMANY(theta_obj, NPY_DOUBLE, 1, 1, NPY_ARRAY_IN_ARRAY);
+    if (theta_arr == NULL) goto fail;
+    phi_arr = (PyArrayObject *)PyArray_FROMANY(phi_obj, NPY_DOUBLE, 1, 1, NPY_ARRAY_IN_ARRAY);
+    if (phi_arr == NULL) goto fail;
+    npy_intp size = PyArray_DIM(theta_arr, 0);
+    if (PyArray_DIM(phi_arr, 0) != size) {
+        PyErr_SetString(PyExc_ValueError, "theta and phi must have the same size.");
+        goto fail;
+    }
+    npy_intp dims[2] = {3, size};
+    vec_arr = (PyArrayObject *)PyArray_SimpleNew(2, dims, NPY_DOUBLE);
+    if (vec_arr == NULL) goto fail;
+
+    const double *theta = (const double *)PyArray_DATA(theta_arr);
+    const double *phi = (const double *)PyArray_DATA(phi_arr);
+    double *x = (double *)PyArray_DATA(vec_arr);
+    const hpg_kernels *kernels = hpg_active_kernels;
+
+    Py_BEGIN_ALLOW_THREADS;
+    for (npy_intp j = 0; j < size; j += VEC_BLOCK) {
+        int n = (size - j < VEC_BLOCK) ? (int)(size - j) : VEC_BLOCK;
+        double buffer[VEC_BLOCK];
+        const double *p = wrap_block(phi + j, ANGLE_THETAPHI, n, buffer);
+        kernels->angle_to_vector(theta + j, p, x + j, x + size + j, x + 2 * size + j, n);
+    }
+    Py_END_ALLOW_THREADS;
+
+    Py_DECREF(theta_arr);
+    Py_DECREF(phi_arr);
+    return (PyObject *)vec_arr;
+
+fail:
+    Py_XDECREF(theta_arr);
+    Py_XDECREF(phi_arr);
+    return NULL;
+}
+
+PyDoc_STRVAR(vector_to_thetaphi_doc,
+             "_vector_to_thetaphi(vec)\n"
+             "--\n\n"
+             "Convert vectors, as an array (N, 3), to co-latitude/longitude in radians.\n"
+             "\n"
+             "Returns\n"
+             "-------\n"
+             "theta, phi : `np.ndarray` (N,)\n"
+             "    Theta is NaN for vectors with zero length.\n");
+
+static PyObject *vector_to_thetaphi_meth(PyObject *dummy, PyObject *args) {
+    PyObject *vec_obj = NULL;
+    PyArrayObject *vec_arr = NULL, *theta_arr = NULL, *phi_arr = NULL;
+
+    if (!PyArg_ParseTuple(args, "O", &vec_obj)) return NULL;
+    vec_arr = (PyArrayObject *)PyArray_FROMANY(vec_obj, NPY_DOUBLE, 2, 2, NPY_ARRAY_IN_ARRAY);
+    if (vec_arr == NULL) goto fail;
+    if (PyArray_DIM(vec_arr, 1) != 3) {
+        PyErr_SetString(PyExc_ValueError, "vec must have 3 columns.");
+        goto fail;
+    }
+    npy_intp size = PyArray_DIM(vec_arr, 0);
+    theta_arr = (PyArrayObject *)PyArray_SimpleNew(1, &size, NPY_DOUBLE);
+    if (theta_arr == NULL) goto fail;
+    phi_arr = (PyArrayObject *)PyArray_SimpleNew(1, &size, NPY_DOUBLE);
+    if (phi_arr == NULL) goto fail;
+
+    const double *vec = (const double *)PyArray_DATA(vec_arr);
+    double *theta = (double *)PyArray_DATA(theta_arr), *phi = (double *)PyArray_DATA(phi_arr);
+    const hpg_kernels *kernels = hpg_active_kernels;
+
+    Py_BEGIN_ALLOW_THREADS;
+    for (npy_intp j = 0; j < size; j += VEC_BLOCK) {
+        int n = (size - j < VEC_BLOCK) ? (int)(size - j) : VEC_BLOCK;
+        double x[VEC_BLOCK], y[VEC_BLOCK], z[VEC_BLOCK];
+        for (int i = 0; i < n; i++) {
+            x[i] = vec[3 * (j + i)];
+            y[i] = vec[3 * (j + i) + 1];
+            z[i] = vec[3 * (j + i) + 2];
+        }
+        kernels->vector_to_angle(x, y, z, theta + j, phi + j, n);
+    }
+    Py_END_ALLOW_THREADS;
+
+    Py_DECREF(vec_arr);
+    return Py_BuildValue("NN", theta_arr, phi_arr);
+
+fail:
+    Py_XDECREF(vec_arr);
+    Py_XDECREF(theta_arr);
+    return NULL;
+}
+
 PyDoc_STRVAR(get_kernels_doc,
              "_get_kernels()\n"
              "--\n\n"
@@ -4460,6 +4567,8 @@ static PyMethodDef hpgeom_methods[] = {
      METH_VARARGS | METH_KEYWORDS, get_interpolation_weights_doc},
     {"pixel_ranges_to_pixels", (PyCFunction)(void (*)(void))pixel_ranges_to_pixels,
      METH_VARARGS | METH_KEYWORDS, pixel_ranges_to_pixels_doc},
+    {"_thetaphi_to_vector", thetaphi_to_vector_meth, METH_VARARGS, thetaphi_to_vector_doc},
+    {"_vector_to_thetaphi", vector_to_thetaphi_meth, METH_VARARGS, vector_to_thetaphi_doc},
     {"_get_kernels", get_kernels_meth, METH_NOARGS, get_kernels_doc},
     {"_set_kernels", set_kernels_meth, METH_VARARGS, set_kernels_doc},
     {NULL, NULL, 0, NULL}};

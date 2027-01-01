@@ -31,6 +31,7 @@
 #include <stdlib.h>
 
 #include "healpix_geom.h"
+#include "hpgeom_math.h"
 #include "hpgeom_stack.h"
 #include "hpgeom_utils.h"
 
@@ -115,7 +116,7 @@ static inline int64_t special_div(int64_t a, int64_t b) {
 }
 
 static inline double safe_atan2(double y, double x) {
-    return ((x == 0.) && (y == 0.)) ? 0.0 : atan2(y, x);
+    return ((x == 0.) && (y == 0.)) ? 0.0 : hpg_atan2(y, x);
 }
 
 static inline void vec3_crossprod(const vec3 *v1, const vec3 *v2, vec3 *prod) {
@@ -153,7 +154,7 @@ static inline void vec3_scale(const vec3 *a, double s, vec3 *scaled) {
 static inline double vec3_angle(const vec3 *a, const vec3 *b) {
     vec3 c;
     vec3_crossprod(a, b, &c);
-    return atan2(vec3_length(&c), vec3_dotprod(a, b));
+    return hpg_atan2(vec3_length(&c), vec3_dotprod(a, b));
 }
 
 static inline void vec3_add(const vec3 *v1, const vec3 *v2, vec3 *sum) {
@@ -218,9 +219,11 @@ healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme) {
 int64_t ang2pix(healpix_info *hpx, double theta, double phi) {
     if ((theta < 0.01) || (theta > 3.14159 - 0.01)) {
         // cos(theta) loses precision near the poles, so sin(theta) is used as well.
-        return loc2pix(hpx, cos(theta), phi, sin(theta), true);
+        double sth, cth;
+        hpg_sincos(theta, &sth, &cth);
+        return loc2pix(hpx, cth, phi, sth, true);
     } else {
-        return loc2pix(hpx, cos(theta), phi, 0.0, false);
+        return loc2pix(hpx, hpg_cos(theta), phi, 0.0, false);
     }
 }
 
@@ -240,29 +243,29 @@ void pix2ang(healpix_info *hpx, int64_t pix, double *theta, double *phi) {
     bool have_sth;
     pix2loc(hpx, pix, &z, phi, &sth, &have_sth);
     if (have_sth) {
-        *theta = atan2(sth, z);
+        *theta = hpg_atan2(sth, z);
     } else {
-        *theta = acos(z);
+        *theta = hpg_acos(z);
     }
 }
 
-vec3 pix2vec(healpix_info *hpx, int64_t pix) {
-    double z, phi, sth;
-    bool have_sth;
-    vec3 res;
+/* The sin(theta) which was not calculated by pix2loc() or xyf2loc(). */
+static inline double get_sth(double z, double sth, bool have_sth) {
+    return have_sth ? sth : sqrt((1.0 - z) * (1.0 + z));
+}
+
+/* This is always inlined because it is used for each pixel in some of the queries. */
+HPG_INLINE vec3 pix2vec_inline(healpix_info *hpx, int64_t pix) {
+    double z, phi, sth = 0.0, sp, cp;
+    bool have_sth = false;
     pix2loc(hpx, pix, &z, &phi, &sth, &have_sth);
-    if (have_sth) {
-        res.x = sth * cos(phi);
-        res.y = sth * sin(phi);
-        res.z = z;
-    } else {
-        sth = sqrt((1 - z) * (1 + z));
-        res.x = sth * cos(phi);
-        res.y = sth * sin(phi);
-        res.z = z;
-    }
+    sth = get_sth(z, sth, have_sth);
+    vsincos(phi, &sp, &cp);
+    vec3 res = {sth * cp, sth * sp, z};
     return res;
 }
+
+vec3 pix2vec(healpix_info *hpx, int64_t pix) { return pix2vec_inline(hpx, pix); }
 
 void pix2zphi(healpix_info *hpx, int64_t pix, double *z, double *phi) {
     bool dum_b;
@@ -633,8 +636,10 @@ double max_pixrad(healpix_info *hpx) {
     va.z = 2. / 3.;
     double phi_a = HPG_PI / (4. * hpx->nside);
     double sintheta = sqrt((1.0 - va.z) * (1.0 + va.z));
-    va.x = sintheta * cos(phi_a);
-    va.y = sintheta * sin(phi_a);
+    double sp, cp;
+    hpg_sincos(phi_a, &sp, &cp);
+    va.x = sintheta * cp;
+    va.y = sintheta * sp;
 
     double t1 = 1.0 - 1.0 / hpx->nside;
     t1 *= t1;
@@ -648,7 +653,7 @@ double max_pixrad(healpix_info *hpx) {
     vec3 vcross;
     vec3_crossprod(&va, &vb, &vcross);
     double vdot = vec3_dotprod(&va, &vb);
-    return atan2(vec3_length(&vcross), vdot);
+    return hpg_atan2(vec3_length(&vcross), vdot);
 }
 
 int64_t ring_above(healpix_info *hpx, double z) {
@@ -661,9 +666,9 @@ int64_t ring_above(healpix_info *hpx, double z) {
 
 /* As ring_above(), but also accurate near the poles, where cos(theta) loses precision. */
 static int64_t ring_above_theta(healpix_info *hpx, double theta) {
-    double z = cos(theta);
+    double z = hpg_cos(theta);
     if (fabs(z) <= 0.99) return ring_above(hpx, z);
-    double sth = fabs(sin(theta));
+    double sth = fabs(hpg_sin(theta));
     int64_t iring = (int64_t)(hpx->nside * sth / sqrt((1.0 + fabs(z)) / 3.));
     return (z > 0) ? iring : 4 * hpx->nside - iring - 1;
 }
@@ -686,8 +691,8 @@ void get_ring_info_small(healpix_info *hpx, int64_t ring, int64_t *startpix, int
     }
 }
 
-static inline double cosdist_zphi(double z1, double phi1, double z2, double phi2) {
-    return z1 * z2 + cos(phi1 - phi2) * sqrt((1.0 - z1 * z1) * (1.0 - z2 * z2));
+HPG_INLINE double cosdist_zphi(double z1, double phi1, double z2, double phi2) {
+    return z1 * z2 + hpg_cos(phi1 - phi2) * sqrt((1.0 - z1 * z1) * (1.0 - z2 * z2));
 }
 
 /*
@@ -697,13 +702,13 @@ static inline double cosdist_zphi(double z1, double phi1, double z2, double phi2
 #define SMALL_RADIUS 1e-3
 
 static inline double chord2_from_angle(double angle) {
-    double s = 2.0 * sin(0.5 * angle);
+    double s = 2.0 * hpg_sin(0.5 * angle);
     return s * s;
 }
 
 static inline double chord2_zsphi(double z1, double sth1, double phi1, double z2, double sth2,
                                   double phi2) {
-    double dz = z1 - z2, ds = sth1 - sth2, s = sin(0.5 * (phi1 - phi2));
+    double dz = z1 - z2, ds = sth1 - sth2, s = hpg_sin(0.5 * (phi1 - phi2));
     return dz * dz + ds * ds + 4.0 * sth1 * sth2 * s * s;
 }
 
@@ -898,15 +903,15 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         }
 
         bool small = (radius < SMALL_RADIUS);
-        double cosrbig = cos(rbig);
+        double cosrbig = hpg_cos(rbig);
         double chord2big = chord2_from_angle(rbig);
 
-        double z0 = cos(ptg_theta);
-        double sth0 = sin(ptg_theta);
+        double z0 = hpg_cos(ptg_theta);
+        double sth0 = hpg_sin(ptg_theta);
         double xa = 1.0 / sqrt((1 - z0) * (1 + z0));
 
-        disk_limit disk = {z0, sth0, ptg_phi, small ? chord2_from_angle(rsmall) : cos(rsmall),
-                           small};
+        disk_limit disk = {z0, sth0, ptg_phi,
+                           small ? chord2_from_angle(rsmall) : hpg_cos(rsmall), small};
 
         int64_t cpix = ang2pix(hpx, ptg_theta, ptg_phi);
 
@@ -939,7 +944,7 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
                     fullcircle = true;
                     dphi = HPG_PI - 1e-15;
                 } else if (num > 0) {
-                    dphi = 2.0 * asin(sqrt(num / den));
+                    dphi = 2.0 * hpg_asin(sqrt(num / den));
                 }
             } else {
                 double x = (cosrbig - z * z0) * xa;
@@ -949,7 +954,7 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
                     fullcircle = (fct != 1) && (x < 0);
                     dphi = fullcircle ? HPG_PI - 1e-15 : 0;
                 } else {
-                    dphi = atan2(sqrt(ysq), x);
+                    dphi = hpg_atan2(sqrt(ysq), x);
                 }
             }
             if (dphi > 0) {
@@ -1021,12 +1026,12 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
         int omax = hpx->order + oplus;  // the order up to which we test
 
         // Statically define the array of bases because it's not large.
-        double ptg_z = cos(ptg_theta);
+        double ptg_z = hpg_cos(ptg_theta);
         struct healpix_info base[MAX_ORDER + 1];
         double crpdr[MAX_ORDER + 1], crmdr[MAX_ORDER + 1];
-        double cosrad = cos(radius);
+        double cosrad = hpg_cos(radius);
         bool small = (radius < SMALL_RADIUS);
-        double ptg_sth = sin(ptg_theta);
+        double ptg_sth = hpg_sin(ptg_theta);
         double chord2 = chord2_from_angle(radius);
         double chord2pdr[MAX_ORDER + 1], chord2mdr[MAX_ORDER + 1];
         stk = i64stack_new(2 * (12 + 3 * omax), status, err);
@@ -1048,8 +1053,8 @@ void query_disc(healpix_info *hpx, double ptg_theta, double ptg_phi, double radi
             chord2pdr[o] = chord2_from_angle(radius + dr);
             chord2mdr[o] = ((radius - dr) < 0.) ? 0.0 : chord2_from_angle(radius - dr);
             // Below -1 so that a pixel center at the antipode is never rejected.
-            crpdr[o] = ((radius + dr) >= HPG_PI) ? -2.0 : cos(radius + dr);
-            crmdr[o] = ((radius - dr) < 0.) ? 1.0 : cos(radius - dr);
+            crpdr[o] = ((radius + dr) >= HPG_PI) ? -2.0 : hpg_cos(radius + dr);
+            crmdr[o] = ((radius - dr) < 0.) ? 1.0 : hpg_cos(radius - dr);
         }
 
         int stacktop = 0;  // a place to save a stack position
@@ -1122,26 +1127,12 @@ void xyf2loc(double x, double y, int face, double *z, double *phi, double *sth,
 }
 
 void locToVec3(double z, double phi, double sth, bool have_sth, vec3 *vec) {
-    if (have_sth) {
-        vec->x = sth * cos(phi);
-        vec->y = sth * sin(phi);
-        vec->z = z;
-    } else {
-        double sintheta = sqrt((1.0 - z) * (1.0 + z));
-        vec->x = sintheta * cos(phi);
-        vec->y = sintheta * sin(phi);
-        vec->z = z;
-    }
-}
-
-void locToPtg(double z, double phi, double sth, bool have_sth, pointing *p) {
-    p->phi = phi;
-
-    if (have_sth) {
-        p->theta = atan2(sth, z);
-    } else {
-        p->theta = acos(z);
-    }
+    double sp, cp;
+    sth = get_sth(z, sth, have_sth);
+    vsincos(phi, &sp, &cp);
+    vec->x = sth * cp;
+    vec->y = sth * sp;
+    vec->z = z;
 }
 
 void boundaries(healpix_info *hpx, int64_t pix, size_t step, pointingarr *out, int *status) {
@@ -1159,16 +1150,18 @@ void boundaries(healpix_info *hpx, int64_t pix, size_t step, pointingarr *out, i
     double yc = (iy + 0.5) / hpx->nside;
     double d = 1.0 / (step * hpx->nside);
     for (size_t i = 0; i < step; i++) {
-        double z, phi, sth;
-        bool have_sth;
-        xyf2loc(xc + dc - i * d, yc + dc, face, &z, &phi, &sth, &have_sth);
-        locToPtg(z, phi, sth, have_sth, &out->data[i]);
-        xyf2loc(xc - dc, yc + dc - i * d, face, &z, &phi, &sth, &have_sth);
-        locToPtg(z, phi, sth, have_sth, &out->data[i + step]);
-        xyf2loc(xc - dc + i * d, yc - dc, face, &z, &phi, &sth, &have_sth);
-        locToPtg(z, phi, sth, have_sth, &out->data[i + 2 * step]);
-        xyf2loc(xc + dc, yc - dc + i * d, face, &z, &phi, &sth, &have_sth);
-        locToPtg(z, phi, sth, have_sth, &out->data[i + 3 * step]);
+        double z[4], phi[4], sth[4] = {0.0}, theta[4];
+        bool have_sth[4] = {false};
+        double x[4] = {xc + dc - i * d, xc - dc, xc - dc + i * d, xc + dc};
+        double y[4] = {yc + dc, yc + dc - i * d, yc - dc, yc - dc + i * d};
+        for (int j = 0; j < 4; j++)
+            xyf2loc(x[j], y[j], face, &z[j], &phi[j], &sth[j], &have_sth[j]);
+        for (int j = 0; j < 4; j++) sth[j] = get_sth(z[j], sth[j], have_sth[j]);
+        for (int j = 0; j < 4; j++) theta[j] = vatan2p(sth[j], z[j]);
+        for (int j = 0; j < 4; j++) {
+            out->data[i + j * step].theta = theta[j];
+            out->data[i + j * step].phi = phi[j];
+        }
     }
 }
 
@@ -1377,9 +1370,9 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
                 double rbig = dblmin(HPG_PI, rad[i] + rpbig);
                 pointing pnt;
                 pointing_from_vec3(&norm->data[i], &pnt);
-                cosrbig->data[counter] = cos(rbig);
-                double cth = cos(pnt.theta);
-                disk_limit disk = {cth, sin(pnt.theta), pnt.phi, cos(rsmall), false};
+                cosrbig->data[counter] = hpg_cos(rbig);
+                double cth = hpg_cos(pnt.theta);
+                disk_limit disk = {cth, hpg_sin(pnt.theta), pnt.phi, hpg_cos(rsmall), false};
                 disks[counter] = disk;
                 z0->data[counter] = cth;
                 if (fct > 1) {
@@ -1421,7 +1414,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
                 double x = (cosrbig->data[j] - z * z0->data[j]) * xa->data[j];
                 double ysq = sth * sth - x * x;
                 if (ysq > 0) {
-                    double dphi = atan2(sqrt(ysq), x);
+                    double dphi = hpg_atan2(sqrt(ysq), x);
                     int64_t ip_lo =
                         (int64_t)floor((nr * HPG_INV_TWOPI) * (ptg->data[j].phi - dphi) -
                                        shift) +
@@ -1521,11 +1514,12 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             double dr = max_pixrad(&base[o]);  // safety distance
 
             for (size_t i = 0; i < nv; i++) {
-                crlimit0[o]->data[i] = (rad[i] + dr >= HPG_PI) ? -2.0 : cos(rad[i] + dr);
+                crlimit0[o]->data[i] = (rad[i] + dr >= HPG_PI) ? -2.0 : hpg_cos(rad[i] + dr);
                 // Allow for the rounding of the cosine, so that no pixels are missed.
                 if (rad[i] + dr < SMALL_RADIUS) crlimit0[o]->data[i] -= 1e-15;
-                crlimit1[o]->data[i] = (o == ostart) ? cos(rad[i]) : crlimit1[ostart]->data[i];
-                crlimit2[o]->data[i] = (rad[i] - dr < 0.) ? 1.0 : cos(rad[i] - dr);
+                crlimit1[o]->data[i] =
+                    (o == ostart) ? hpg_cos(rad[i]) : crlimit1[ostart]->data[i];
+                crlimit2[o]->data[i] = (rad[i] - dr < 0.) ? 1.0 : hpg_cos(rad[i] - dr);
             }
         }
 
@@ -1536,7 +1530,7 @@ void query_multidisc(healpix_info *hpx, vec3arr *norm, double *rad, double theta
             i64stack_pop_pair(stk, &pix, &temp, status, err);
             if (!*status) goto cleanup_nest;
             int o = (int)temp;
-            vec3 pv = pix2vec(&base[o], pix);
+            vec3 pv = pix2vec_inline(&base[o], pix);
 
             // The disks that contain all of the parent pixel also contain all of this one,
             // so only the others need to be checked.
@@ -1678,8 +1672,8 @@ static void poly_edge_init(poly_edge *e, const vec3 *a, const vec3 *b) {
     e->mid = mid;
     vec3_scale(&mid, 1.0 / vec3_length(&mid), &e->c);
     double half = 0.5 * vec3_angle(a, b);
-    e->cos_h = cos(half);
-    e->sin_h = sin(half);
+    e->cos_h = hpg_cos(half);
+    e->sin_h = hpg_sin(half);
 }
 
 /* Is the arc within angular distance dr of the unit vector v? */
@@ -1699,7 +1693,7 @@ static inline bool poly_edge_near(const poly_edge *e, const vec3 *v, double chor
 static double poly_edge_dist(const poly_edge *e, const vec3 *v) {
     if (vec3_dotprod(v, &e->ta) >= 0.0 && vec3_dotprod(v, &e->tb) >= 0.0) {
         double s = fabs(vec3_dotprod(v, &e->n));
-        return asin(s > 1.0 ? 1.0 : s);
+        return hpg_asin(s > 1.0 ? 1.0 : s);
     }
     double da = vec3_angle(v, &e->a), db = vec3_angle(v, &e->b);
     return (da < db) ? da : db;
@@ -1752,7 +1746,8 @@ static bool poly_segment_degenerate(const vec3 *p, const vec3 *q, const poly_edg
     double tol = 1e-8 * vec3_length(&d) + 1e-15;
     for (size_t k = 0; k < cnt; k++) {
         const poly_edge *e = (idx == NULL) ? &edges[k] : &edges[idx[k]];
-        if (fabs(vec3_dotprod(&e->n, p)) < tol && fabs(vec3_dotprod(&e->n, q)) < tol) return true;
+        if (fabs(vec3_dotprod(&e->n, p)) < tol && fabs(vec3_dotprod(&e->n, q)) < tol)
+            return true;
     }
     return false;
 }
@@ -1954,7 +1949,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         vec3_crossprod(&nin_, b, &tin);
         vec3_crossprod(&nout, b, &tout);
         vec3_crossprod(&tin, &tout, &tc);
-        double turn = atan2(vec3_dotprod(&tc, b), vec3_dotprod(&tin, &tout));
+        double turn = hpg_atan2(vec3_dotprod(&tc, b), vec3_dotprod(&tin, &tout));
         if (fabs(turn) > HPG_PI - 1e-9) {
             snprintf(err, ERR_SIZE, "Polygon is not simple (edges double back at a vertex).");
             *status = 0;
@@ -1993,10 +1988,10 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     }
     for (size_t i = 0; i < ne; i++) {
         const poly_edge *e = &edges[i];
-        double theta = atan2(sqrt(e->c.x * e->c.x + e->c.y * e->c.y), e->c.z);
-        double half = atan2(e->sin_h, e->cos_h);
-        zranges[i].lo = (theta + half < HPG_PI) ? cos(theta + half) - 1e-14 : -2.0;
-        zranges[i].hi = (theta - half > 0.0) ? cos(theta - half) + 1e-14 : 2.0;
+        double theta = hpg_atan2(sqrt(e->c.x * e->c.x + e->c.y * e->c.y), e->c.z);
+        double half = hpg_atan2(e->sin_h, e->cos_h);
+        zranges[i].lo = (theta + half < HPG_PI) ? hpg_cos(theta + half) - 1e-14 : -2.0;
+        zranges[i].hi = (theta - half > 0.0) ? hpg_cos(theta - half) + 1e-14 : 2.0;
         zranges[i].edge = i;
     }
     qsort(zranges, ne, sizeof(poly_zrange), poly_zrange_compare);
@@ -2033,9 +2028,9 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         }
         double delta = 0.5 * dmin;
         if (delta > 0.1) delta = 0.1;
-        ref.x = cos(delta) * m.x + sin(delta) * edges[0].n.x;
-        ref.y = cos(delta) * m.y + sin(delta) * edges[0].n.y;
-        ref.z = cos(delta) * m.z + sin(delta) * edges[0].n.z;
+        ref.x = hpg_cos(delta) * m.x + hpg_sin(delta) * edges[0].n.x;
+        ref.y = hpg_cos(delta) * m.y + hpg_sin(delta) * edges[0].n.y;
+        ref.z = hpg_cos(delta) * m.z + hpg_sin(delta) * edges[0].n.z;
     }
 
     bool inclusive = (fact != 0);
@@ -2047,9 +2042,9 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
     for (int o = 0; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         double dr = max_pixrad(&base[o]) * (1.0 + 1e-10) + 1e-15;  // safety distance
-        double chord = 2.0 * sin(0.5 * dr);
+        double chord = 2.0 * hpg_sin(0.5 * dr);
         chord2[o] = chord * chord;
-        sindr[o] = sin(dr);
+        sindr[o] = hpg_sin(dr);
     }
 
     /* Edge-index stack; the root list is all edges. */
@@ -2089,7 +2084,7 @@ void query_polygon_simple_nonconvex(healpix_info *hpx, vec3arr *vertices, int fa
         /* Everything above the parent's list belongs to finished subtrees. */
         esize = node.par_off + node.par_cnt;
 
-        vec3 v = pix2vec(&base[o], node.pix);
+        vec3 v = pix2vec_inline(&base[o], node.pix);
         bool inside;
         if (node.root) {
             inside = !poly_path_parity_all(&ref, &v, edges, ne);  // ref is inside
@@ -2155,11 +2150,11 @@ static double polygon_extent(const vec3arr *vv) {
 bool polygon_needs_nest(healpix_info *hpx, pointingarr *vertex) {
     if (hpx->order < 0 || vertex->size < 3) return false;
     double extent2 = 0.0;
-    double z0 = cos(vertex->data[0].theta), sth0 = sin(vertex->data[0].theta);
+    double z0 = hpg_cos(vertex->data[0].theta), sth0 = hpg_sin(vertex->data[0].theta);
     for (size_t i = 1; i < vertex->size; i++) {
         const pointing *p = &vertex->data[i];
-        double d2 =
-            chord2_zsphi(cos(p->theta), sin(p->theta), p->phi, z0, sth0, vertex->data[0].phi);
+        double d2 = chord2_zsphi(hpg_cos(p->theta), hpg_sin(p->theta), p->phi, z0, sth0,
+                                 vertex->data[0].phi);
         if (d2 > extent2) extent2 = d2;
     }
     return sqrt(extent2) * max_pixrad(hpx) < 3e-14;
@@ -2260,7 +2255,7 @@ void query_polygon(healpix_info *hpx, pointingarr *vertex, int fact, i64rangeset
         } else {
             double cosrad;
             find_enclosing_circle(vv, &normal->data[nv], &cosrad);
-            rad[nv] = acos(cosrad);
+            rad[nv] = hpg_acos(cosrad);
             // Allow for the rounding of acos().
             if (rad[nv] < SMALL_RADIUS) rad[nv] += 4e-16 / rad[nv];
         }
@@ -2344,8 +2339,8 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
     vec3 f1vec, f2vec;
     pointing f1ptg, f2ptg;
 
-    double cos_alpha = cos(alpha);
-    double sin_alpha = sin(alpha);
+    double cos_alpha = hpg_cos(alpha);
+    double sin_alpha = hpg_sin(alpha);
     // The distance gamma from the center to each focus is given by
     //   cos(gamma) = cos(semi_major) / cos(semi_minor)
     // which is written here with half-angles to be accurate for small ellipses.
@@ -2353,17 +2348,18 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
     // is used there.
     double gamma;
     if (semi_major < HPG_HALFPI) {
-        gamma = 2.0 * asin(sqrt(sin(0.5 * (semi_major + semi_minor)) *
-                                sin(0.5 * (semi_major - semi_minor)) / cos(semi_minor)));
+        gamma = 2.0 *
+                hpg_asin(sqrt(hpg_sin(0.5 * (semi_major + semi_minor)) *
+                              hpg_sin(0.5 * (semi_major - semi_minor)) / hpg_cos(semi_minor)));
     } else {
         gamma = sqrt((semi_major - semi_minor) * (semi_major + semi_minor));
     }
-    double sin_gamma = sin(gamma);
-    double cos_gamma = cos(gamma);
-    double cos_phi = cos(ptg_phi);
-    double cos_theta = cos(ptg_theta);
-    double sin_phi = sin(ptg_phi);
-    double sin_theta = sin(ptg_theta);
+    double sin_gamma = hpg_sin(gamma);
+    double cos_gamma = hpg_cos(gamma);
+    double cos_phi = hpg_cos(ptg_phi);
+    double cos_theta = hpg_cos(ptg_theta);
+    double sin_phi = hpg_sin(ptg_phi);
+    double sin_theta = hpg_sin(ptg_theta);
 
     f1vec.x = cos_alpha * sin_gamma * cos_phi * cos_theta + sin_alpha * sin_gamma * sin_phi +
               cos_gamma * cos_phi * sin_theta;
@@ -2394,7 +2390,7 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
     struct healpix_info base[MAX_ORDER + 1];
 
     bool small = (semi_major < SMALL_RADIUS);
-    double f1sth = sin(f1ptg.theta), f2sth = sin(f2ptg.theta);
+    double f1sth = hpg_sin(f1ptg.theta), f2sth = hpg_sin(f2ptg.theta);
 
     double dr[MAX_ORDER + 1];
     double dmdr[MAX_ORDER + 1];
@@ -2433,12 +2429,12 @@ void query_ellipse(healpix_info *hpx, double ptg_theta, double ptg_phi, double s
             pix2zsphi(&base[o], pix, &pix_z, &pix_sth, &pix_phi);
             double c1 = chord2_zsphi(f1vec.z, f1sth, f1ptg.phi, pix_z, pix_sth, pix_phi);
             double c2 = chord2_zsphi(f2vec.z, f2sth, f2ptg.phi, pix_z, pix_sth, pix_phi);
-            d = 2.0 * asin(dblmin(0.5 * sqrt(c1), 1.0)) +
-                2.0 * asin(dblmin(0.5 * sqrt(c2), 1.0));
+            d = 2.0 * hpg_asin(dblmin(0.5 * sqrt(c1), 1.0)) +
+                2.0 * hpg_asin(dblmin(0.5 * sqrt(c2), 1.0));
         } else {
             pix2zphi(&base[o], pix, &pix_z, &pix_phi);
-            d = acos(cosdist_zphi(f1vec.z, f1ptg.phi, pix_z, pix_phi)) +
-                acos(cosdist_zphi(f2vec.z, f2ptg.phi, pix_z, pix_phi));
+            d = hpg_acos(cosdist_zphi(f1vec.z, f1ptg.phi, pix_z, pix_phi)) +
+                hpg_acos(cosdist_zphi(f2vec.z, f2ptg.phi, pix_z, pix_phi));
         }
         if (d <= dpdr[o]) {
             int zone = (d >= 2 * semi_major) ? 1 : ((d > dmdr[o]) ? 2 : 3);
@@ -2500,7 +2496,7 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     // The center of the box, and an upper limit on the distance to anywhere in it, by moving
     // along the central parallel and then along a meridian.
     double thetam = 0.5 * (ptg_theta0 + ptg_theta1);
-    double sm = sin(thetam), cm = cos(thetam);
+    double sm = hpg_sin(thetam), cm = hpg_cos(thetam);
     vec3 cen = {sm * m[0] + cm * p[0], sm * m[1] + cm * p[1], sm * m[2] + cm * p[2]};
     double extent =
         (full_lon || lune_union) ? HPG_PI : 0.5 * (ptg_theta1 - ptg_theta0) + sm * half_width;
@@ -2514,15 +2510,15 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
     for (int o = ostart; o <= omax; o++) {
         base[o] = healpix_info_from_order(o, NEST);
         dr[o] = max_pixrad(&base[o]);  // safety distance
-        sdr[o] = sin(dr[o]);           // dr[o] < pi/2 always
+        sdr[o] = hpg_sin(dr[o]);       // dr[o] < pi/2 always
 
         double lo = ptg_theta0 - dr[o], hi = ptg_theta1 + dr[o];
-        cos_out0[o] = (lo > 0.0) ? cos(lo) + margin : 2.0;
-        cos_out1[o] = (hi < HPG_PI) ? cos(hi) - margin : -2.0;
+        cos_out0[o] = (lo > 0.0) ? hpg_cos(lo) + margin : 2.0;
+        cos_out1[o] = (hi < HPG_PI) ? hpg_cos(hi) - margin : -2.0;
         lo = ptg_theta0 + dr[o];
         hi = ptg_theta1 - dr[o];
-        cos_in0[o] = (lo < hi) ? cos(lo) - margin : -2.0;
-        cos_in1[o] = (lo < hi) ? cos(hi) + margin : 2.0;
+        cos_in0[o] = (lo < hi) ? hpg_cos(lo) - margin : -2.0;
+        cos_in1[o] = (lo < hi) ? hpg_cos(hi) + margin : 2.0;
     }
 
     int stacktop = 0;  // a place to save a stack position
@@ -2540,7 +2536,7 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
            3: pixel lies completely inside the shape */
 
         // The following code handles rotated frames by moving the pole.
-        vec3 pv = pix2vec(&base[o], pix);
+        vec3 pv = pix2vec_inline(&base[o], pix);
         double v[3] = {pv.x, pv.y, pv.z};
 
         int zone_theta = 0, zone_phi = 0;
@@ -2554,7 +2550,7 @@ void query_box_vec(healpix_info *hpx, const double p[3], double ptg_theta0, doub
             double cx = p[1] * v[2] - p[2] * v[1];
             double cy = p[2] * v[0] - p[0] * v[2];
             double cz = p[0] * v[1] - p[1] * v[0];
-            double pix_theta = atan2(sqrt(cx * cx + cy * cy + cz * cz), cos_theta);
+            double pix_theta = hpg_atan2(sqrt(cx * cx + cy * cy + cz * cz), cos_theta);
 
             /* Check in the colatitude (theta) direction */
             /* Note that the Box shape is inclusive of boundaries. */
@@ -2626,12 +2622,12 @@ void get_ring_info2(healpix_info *hpx, int64_t ring, int64_t *startpix, int64_t 
         double tmp = northring * northring * hpx->fact2;
         double costheta = 1 - tmp;
         double sintheta = sqrt(tmp * (2 - tmp));
-        *theta = atan2(sintheta, costheta);
+        *theta = hpg_atan2(sintheta, costheta);
         *ringpix = 4 * northring;
         *shifted = true;
         *startpix = 2 * northring * (northring - 1);
     } else {
-        *theta = acos((2 * hpx->nside - northring) * hpx->fact1);
+        *theta = hpg_acos((2 * hpx->nside - northring) * hpx->fact1);
         *ringpix = 4 * hpx->nside;
         *shifted = ((northring - hpx->nside) & 1) == 0;
         *startpix = hpx->ncap + (northring - hpx->nside) * *ringpix;

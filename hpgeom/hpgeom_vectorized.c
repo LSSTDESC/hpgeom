@@ -18,19 +18,6 @@
  */
 
 /*
- * The polynomials for sin, cos and atan are from fdlibm:
- *
- * ====================================================
- * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
- *
- * Developed at SunPro, a Sun Microsystems, Inc. business.
- * Permission to use, copy, modify, and distribute this
- * software is freely granted, provided that this notice
- * is preserved.
- * ====================================================
- */
-
-/*
  * These are written as branch-free loops in plain C, so that the compiler can vectorize them
  * for whichever instruction set is enabled. Both sides of each branch of the scalar code in
  * healpix_geom.c are computed, and the right one is selected. See hpgeom_vectorized.h for what
@@ -45,6 +32,7 @@
 #include <string.h>
 
 #include "healpix_geom.h"
+#include "hpgeom_math.h"
 
 #ifndef HPG_KERNELS
 #define HPG_KERNELS baseline
@@ -54,49 +42,21 @@
 #define HPG_STRING_(a) #a
 #define HPG_STRING(a) HPG_STRING_(a)
 
-/* always inline, so that the loops below can be vectorized */
-#if defined(_MSC_VER)
-#define AI static __forceinline
+#define AI HPG_INLINE
+#define SEL HPG_SELECT
+#ifdef _MSC_VER
 #define R __restrict
 #else
-#define AI static inline __attribute__((always_inline))
 #define R restrict
 #endif
-
-#define SEL(c, a, b) ((c) ? (a) : (b))
 
 /* The product of two integers in [0, 2^32); 64-bit multiplies are slow or missing in SIMD. */
 #define M32(a, b) ((int64_t)((uint64_t)(uint32_t)(a) * (uint32_t)(b)))
 
-AI double b2d(uint64_t i) {
-    double d;
-    memcpy(&d, &i, 8);
-    return d;
-}
-
-AI uint64_t d2b(double d) {
-    uint64_t i;
-    memcpy(&i, &d, 8);
-    return i;
-}
-
-/* Adding this (1.5 * 2^52) leaves the integer part of a double in its lowest bits. */
-#define MAGIC 6755399441055744.0
-
-/* floor(x) for |x| < 2^51; there is no instruction for this before SSE4.1 */
-AI double vfloor(double x) {
-#if (defined(__x86_64__) && !defined(__SSE4_1__)) || defined(_MSC_VER)
-    double t = (x + MAGIC) - MAGIC;
-    return t - SEL(t > x, 1.0, 0.0);
-#else
-    return floor(x);
-#endif
-}
-
 /* int64<->double for |values| < 2^51; x86 only has instructions for these with AVX512DQ */
 #if (defined(__x86_64__) && !defined(__AVX512DQ__)) || defined(_MSC_VER)
-AI int64_t ftoi(double x) { return (int64_t)(d2b(vfloor(x) + MAGIC) - d2b(MAGIC)); }
-AI double itof(int64_t i) { return b2d((uint64_t)i + d2b(MAGIC)) - MAGIC; }
+AI int64_t ftoi(double x) { return (int64_t)(d2b(vfloor(x) + HPG_MAGIC) - d2b(HPG_MAGIC)); }
+AI double itof(int64_t i) { return b2d((uint64_t)i + d2b(HPG_MAGIC)) - HPG_MAGIC; }
 /* and for any value in [0, 2^63): only the last addition is rounded */
 AI double itof_big(int64_t i) {
     return itof((int64_t)((uint64_t)i >> 32)) * 4294967296.0 + itof(i & 0xffffffffll);
@@ -112,67 +72,6 @@ AI int64_t visqrt(int64_t i) {
     int64_t s = ftoi(sqrt(itof_big(i) + 0.5));
     s -= SEL(M32(s, s) > i, 1, 0);
     return s + SEL(M32(s + 1, s + 1) <= i, 1, 0);
-}
-
-/* sin and cos for |x| < ~100 (fdlibm polynomials) */
-AI void vsincos(double x, double *s, double *c) {
-    /* subtract a multiple of pi/2, in two parts; the first has 33 bits so that n * part is
-       exact */
-    double t = x * 6.36619772367581382433e-01 + MAGIC, n = t - MAGIC;
-    uint64_t q = d2b(t);
-    double r = x - n * 1.57079632673412561417e+00, w0 = -n * 6.07710050650619224932e-11,
-           y = r + w0, e = (r - y) + w0;
-    double z = y * y;
-    double ps = 1.58969099521155010221e-10;
-    ps = z * ps + -2.50507602534068634195e-08;
-    ps = z * ps + 2.75573137070700676789e-06;
-    ps = z * ps + -1.98412698298579493134e-04;
-    ps = z * ps + 8.33333333332248946124e-03;
-    double v = z * y,
-           sn = y - ((z * (0.5 * e - v * ps) - e) - v * -1.66666666666666324348e-01);
-    double pc = -1.13596475577881948265e-11;
-    pc = z * pc + 2.08757232129817482790e-09;
-    pc = z * pc + -2.75573143513906633035e-07;
-    pc = z * pc + 2.48015872894767294178e-05;
-    pc = z * pc + -1.38888888888741095749e-03;
-    pc = z * (z * pc + 4.16666666666666019037e-02);
-    double hz = 0.5 * z, w = 1.0 - hz, cs = w + (((1.0 - w) - hz) + (z * pc - y * e));
-    double a = SEL(q & 1, cs, sn), b = SEL(q & 1, sn, cs);
-    *s = b2d(d2b(a) ^ ((q & 2) << 62));
-    *c = b2d(d2b(b) ^ (((q + 1) & 2) << 62));
-}
-
-/* atan2 for y >= 0 (fdlibm atan polynomial, one division); not both zero */
-AI double vatan2p(double y, double x) {
-    double ax = fabs(x), mx = SEL(ax > y, ax, y), mn = SEL(ax > y, y, ax);
-    int big = mn > 0.4142135623730950488 * mx;
-    double num = SEL(big, mn - mx, mn), den = SEL(big, mx + mn, mx), t = num / den, z = t * t,
-           w = z * z;
-    double s1 = 1.62858201153657823623e-02;
-    s1 = w * s1 + 4.97687799461593236017e-02;
-    s1 = w * s1 + 6.66107313738753120669e-02;
-    s1 = w * s1 + 9.09088713343650656196e-02;
-    s1 = w * s1 + 1.42857142725034663711e-01;
-    s1 = z * (w * s1 + 3.33333333333329318027e-01);
-    double s2 = -3.65315727442169155270e-02;
-    s2 = w * s2 + -5.83357013379057348645e-02;
-    s2 = w * s2 + -7.69187620504482999495e-02;
-    s2 = w * s2 + -1.11111104054623557880e-01;
-    s2 = w * (w * s2 + -1.99999999998764832476e-01);
-    /* result = base +- (t - t*(s1+s2)) with base a multiple of pi/4 */
-    double c = t * (s1 + s2);
-    int swap = !(ax > y), neg = x < 0;
-    double k = SEL(big, 1.0, 0.0);
-    double sg = 1.0;
-    /* angle a = k*pi/4 + atan(t); swap: pi/2 - a; neg: pi - a */
-    k = SEL(swap, 2.0 - k, k);
-    sg = SEL(swap, -sg, sg);
-    k = SEL(neg, 4.0 - k, k);
-    sg = SEL(neg, -sg, sg);
-    double hi = k * 7.85398163397448278999e-01, lo = k * 3.06161699786838301793e-17;
-    t *= sg;
-    c *= sg;
-    return hi - ((c - lo) - t);
 }
 
 AI uint64_t vspread(uint64_t v) {
@@ -496,6 +395,29 @@ static void pixel_to_vector(int64_t nside, int order, int nest, const int64_t *p
         pixel_to_vector_loop(nside, order, 2, p, x, y, z, n);
 }
 
+static void angle_to_vector(const double *R theta, const double *R phi, double *R x,
+                            double *R y, double *R z, int n) {
+    for (int i = 0; i < n; i++) {
+        double st, ct, sp, cp;
+        vsincos(theta[i], &st, &ct);
+        vsincos(phi[i], &sp, &cp);
+        x[i] = st * cp;
+        y[i] = st * sp;
+        z[i] = ct;
+    }
+}
+
+static void vector_to_angle(const double *R x, const double *R y, const double *R z,
+                            double *R theta, double *R phi, int n) {
+    for (int i = 0; i < n; i++) {
+        double rho = hpg_hypot(x[i], y[i]), p = vatan2p(fabs(y[i]), x[i]);
+        int zero = (x[i] == 0) & (y[i] == 0);
+        theta[i] = vatan2p(rho, z[i]);
+        p = SEL(zero, 0.0, p);
+        phi[i] = SEL(y[i] < 0, HPG_TWO_PI - p, p);
+    }
+}
+
 static void nest_to_ring(int64_t nside, int order, const int64_t *R p, int64_t *R out, int n) {
     for (int i = 0; i < n; i++) {
         ring_loc loc = nest_to_loc(nside, order, p[i]);
@@ -517,6 +439,7 @@ static void ring_to_nest(int64_t nside, int order, const int64_t *R p, int64_t *
 
 extern const hpg_kernels HPG_CONCAT(hpg_kernels_, HPG_KERNELS);
 const hpg_kernels HPG_CONCAT(hpg_kernels_, HPG_KERNELS) = {
-    HPG_STRING(HPG_KERNELS), check_angles,    check_pixels,    check_vectors, angle_to_pixel,
-    pixel_to_angle,          vector_to_pixel, pixel_to_vector, nest_to_ring,  ring_to_nest,
+    HPG_STRING(HPG_KERNELS), check_angles,    check_pixels,    check_vectors,
+    angle_to_pixel,          pixel_to_angle,  vector_to_pixel, pixel_to_vector,
+    angle_to_vector,         vector_to_angle, nest_to_ring,    ring_to_nest,
 };

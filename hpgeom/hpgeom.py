@@ -16,6 +16,8 @@ from ._hpgeom import (
     max_pixel_radius,
     get_interpolation_weights,
     pixel_ranges_to_pixels,
+    _thetaphi_to_vector,
+    _vector_to_thetaphi,
 )
 
 __all__ = [
@@ -468,6 +470,8 @@ def angle_to_vector(a, b, lonlat=True, degrees=True):
         If a, b are vectors, returns a 2D array with dimensions (N, 3) with
         one vector per row.  If not vectors, a 1D array with dimensions (3,).
     """
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
     if lonlat:
         theta, phi = lonlat_to_thetaphi(a, b, degrees=degrees)
     else:
@@ -475,8 +479,10 @@ def angle_to_vector(a, b, lonlat=True, degrees=True):
         theta = a
         phi = b
 
-    sin_theta = np.sin(theta)
-    return np.array([sin_theta * np.cos(phi), sin_theta * np.sin(phi), np.cos(theta)]).transpose()
+    theta, phi = np.broadcast_arrays(theta, phi)
+    # The numpy trigonometric functions are not the same on all platforms.
+    vec = _thetaphi_to_vector(theta.ravel(), phi.ravel())
+    return vec.reshape((3, *theta.shape)).transpose()
 
 
 def vector_to_angle(vec, lonlat=True, degrees=True):
@@ -500,12 +506,8 @@ def vector_to_angle(vec, lonlat=True, degrees=True):
     """
     # In lower precision the angles may round to be out of range.
     vec = np.atleast_1d(vec).reshape(-1, 3).astype(np.float64)
-    # Using arctan2 is accurate everywhere, while arccos loses precision near the poles.
-    rho = np.hypot(vec[:, 0], vec[:, 1])
-    theta = np.arctan2(rho, vec[:, 2])
-    # The direction of a zero-length vector is undefined.
-    theta[(rho == 0.0) & (vec[:, 2] == 0.0)] = np.nan
-    phi = np.arctan2(vec[:, 1], vec[:, 0]) % (2.*np.pi)
+    # The numpy trigonometric functions are not the same on all platforms.
+    theta, phi = _vector_to_thetaphi(vec)
     if lonlat:
         return thetaphi_to_lonlat(theta, phi, degrees=degrees)
     else:

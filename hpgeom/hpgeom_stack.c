@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "hpgeom_stack.h"
+#include "hpgeom_math.h"
 #include "hpgeom_utils.h"
 
 struct i64stack *i64stack_new(size_t num, int *status, char *err) {
@@ -338,18 +339,19 @@ void i64rangeset_fill_buffer(struct i64rangeset *rangeset, size_t npix, int64_t 
 }
 
 void vec3_from_pointing(const pointing *p, vec3 *v) {
-    double st = sin(p->theta);
-    v->x = st * cos(p->phi);
-    v->y = st * sin(p->phi);
-    v->z = cos(p->theta);
+    double st, sp, cp;
+    hpg_sincos(p->theta, &st, &v->z);
+    hpg_sincos(p->phi, &sp, &cp);
+    v->x = st * cp;
+    v->y = st * sp;
 }
 
 static inline double safe_atan2(double y, double x) {
-    return ((x == 0.) && (y == 0.)) ? 0.0 : atan2(y, x);
+    return ((x == 0.) && (y == 0.)) ? 0.0 : hpg_atan2(y, x);
 }
 
 void pointing_from_vec3(const vec3 *v, pointing *p) {
-    p->theta = atan2(sqrt(v->x * v->x + v->y * v->y), v->z);
+    p->theta = hpg_atan2(sqrt(v->x * v->x + v->y * v->y), v->z);
     p->phi = safe_atan2(v->y, v->x);
     if (p->phi < 0.) p->phi += HPG_TWO_PI;
 }

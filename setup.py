@@ -62,7 +62,7 @@ class build_ext_kernels(build_ext):
                 output_dir=os.path.join(self.build_temp, name),
                 macros=[('HPG_KERNELS', name)],
                 extra_postargs=flags + arch_flags,
-                depends=['hpgeom/hpgeom_vectorized.h', 'hpgeom/healpix_geom.h'],
+                depends=['hpgeom/hpgeom_vectorized.h', 'hpgeom/hpgeom_math.h', 'hpgeom/healpix_geom.h'],
             )
         if len(KERNELS) > 1:
             ext.define_macros = [('HPG_X86_KERNELS', '1')]

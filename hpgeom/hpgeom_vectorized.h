@@ -29,7 +29,8 @@
  * one for the cpu is selected when hpgeom is imported. All of them give identical results, on
  * every platform. This is because they
  *   - only use operations that are exactly defined (+, -, *, /, sqrt, and integers);
- *   - have their own sin, cos, and atan2, because the ones in libm differ between systems;
+ *   - have their own sin, cos, and atan2 (see hpgeom_math.h), because the ones in libm differ
+ *     between systems;
  *   - do not use fused multiply-add, which is not available on all cpus. The compiler must
  *     not add any either: compilers have different defaults for this, so -ffp-contract=off
  *     is set in setup.py.
@@ -62,6 +63,12 @@ typedef struct hpg_kernels {
                             const double *y, const double *z, int64_t *pix, int n);
     void (*pixel_to_vector)(int64_t nside, int order, int nest, const int64_t *pix, double *x,
                             double *y, double *z, int n);
+    /* theta and phi are in radians, with |phi| < 64. The vectors do not have to be normalized,
+       and theta is NaN if they have zero length. */
+    void (*angle_to_vector)(const double *theta, const double *phi, double *x, double *y,
+                            double *z, int n);
+    void (*vector_to_angle)(const double *x, const double *y, const double *z, double *theta,
+                            double *phi, int n);
     void (*nest_to_ring)(int64_t nside, int order, const int64_t *pix, int64_t *out, int n);
     /* This is NULL if it would be slower than ring2nest(). */
     void (*ring_to_nest)(int64_t nside, int order, const int64_t *pix, int64_t *out, int n);
