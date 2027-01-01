@@ -1,0 +1,66 @@
+# The vectorized kernels must give exactly the same results on all platforms and with all
+# compilers, so this compares them to the reference results on each of them.
+
+name: Kernels
+
+on:
+  push:
+    branches: [ '**' ]
+
+jobs:
+  kernels:
+    name: ${{ matrix.os }}, ${{ matrix.cc }}
+
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+          - os: ubuntu-latest
+            cc: clang
+          # Fused multiply-add is always available on arm, and gcc uses it by default.
+          - os: ubuntu-24.04-arm
+            cc: gcc
+          - os: ubuntu-24.04-arm
+            cc: clang
+          - os: macos-latest
+            cc: clang
+          - os: macos-15-intel
+            cc: clang
+          - os: windows-2022
+            cc: msvc
+
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        # Need to clone everything to determine version from git.
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.13"
+        cache: "pip"
+        cache-dependency-path: "setup.cfg"
+
+    - name: Build and install
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip setuptools
+        if [ "${{ matrix.cc }}" != "msvc" ]; then
+            export CC=${{ matrix.cc }}
+            $CC --version
+        fi
+        python -m pip install -v .[test]
+    - name: Show the kernels
+      shell: bash
+      run: |
+        cd tests
+        python -c "from hpgeom import _hpgeom; print('Kernels (active, available):', _hpgeom._get_kernels())"
+    - name: Test the kernels
+      run: |
+        cd tests
+        pytest -v test_kernels.py
