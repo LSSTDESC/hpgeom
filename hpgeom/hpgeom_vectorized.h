@@ -23,44 +23,59 @@
 #include <stdint.h>
 
 /*
- * PROTOTYPE block kernels for the array conversions, used by hpgeom.c when the inputs are
- * contiguous, there is a single power-of-two nside, and angles are in degrees (lonlat).
+ * Kernels for the array conversions, which work on blocks of contiguous values.
  *
- * The kernels need fused multiply-add. This is always available on 64-bit arm; on x86-64 it
- * must be enabled at compile time because there is no run-time dispatch yet. Without it the
- * original scalar code is used. To enable it, build with
- *     CFLAGS="-O2 -fPIC -ffp-contract=off -march=x86-64-v3"
- * for AVX2, or for AVX-512
- *     CFLAGS="-O2 -fPIC -ffp-contract=off -march=x86-64-v4 -mprefer-vector-width=512"
- * CFLAGS replaces the default flags with recent versions of setuptools, so it must include
- * -O2. -ffp-contract=off keeps the results of the scalar code the same.
+ * hpgeom_vectorized.c is compiled once for each instruction set (see setup.py), and the best
+ * one for the cpu is selected when hpgeom is imported. All of them give identical results, on
+ * every platform. This is because they
+ *   - only use operations that are exactly defined (+, -, *, /, sqrt, and integers);
+ *   - have their own sin, cos, and atan2, because the ones in libm differ between systems;
+ *   - do not use fused multiply-add, which is not available on all cpus. The compiler must
+ *     not add any either: compilers have different defaults for this, so -ffp-contract=off
+ *     is set in setup.py.
  */
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__aarch64__) || defined(__FMA__))
-#define HPG_VECTORIZED 1
-#else
-#define HPG_VECTORIZED 0
-#endif
 
-#if HPG_VECTORIZED
-
+/* The maximum number of values in one call. */
 #define VEC_BLOCK 256
 
-/* These return 1 if all of the inputs can be used by the kernels below. If not, the scalar
-   code must be used, which also reports any errors. */
-int vec_check_lonlat(const double *lon, const double *lat, int n);
-int vec_check_pixels(const int64_t *pix, int64_t npix, int n);
-int vec_check_vectors(const double *x, const double *y, const double *z, int n);
+/* Units of the angles. */
+enum { ANGLE_LONLAT_DEG = 0, ANGLE_LONLAT_RAD = 1, ANGLE_THETAPHI = 2 };
 
-void vec_lonlat_to_nest(int64_t nside, int64_t order, const double *lon, const double *lat,
-                        int64_t *pix, int n);
-void vec_lonlat_to_ring(int64_t nside, const double *lon, const double *lat, int64_t *pix,
-                        int n);
-void vec_nest_to_lonlat(int64_t nside, int64_t order, const int64_t *pix, double *lon,
-                        double *lat, int n);
-void vec_nest_to_vector(int64_t nside, int64_t order, const int64_t *pix, double *x, double *y,
-                        double *z, int n);
-void vec_vector_to_nest(int64_t nside, int64_t order, const double *x, const double *y,
-                        const double *z, int64_t *pix, int n);
+/* Returned by check_angles. */
+enum { ANGLE_BAD = 1, ANGLE_WRAP = 2 };
 
-#endif /* HPG_VECTORIZED */
+typedef struct hpg_kernels {
+    const char *name;
+    /* ANGLE_BAD if any are out of range or not finite; ANGLE_WRAP if any longitudes have to
+       be wrapped before they are used by angle_to_pixel. */
+    int (*check_angles)(int units, const double *a, const double *b, int n);
+    /* These return 1 if all of the values can be used. */
+    int (*check_pixels)(const int64_t *pix, int64_t npix, int n);
+    int (*check_vectors)(const double *x, const double *y, const double *z, int n);
+
+    /* order is -1 if nside is not a power of 2, which is only allowed for ring ordering. */
+    void (*angle_to_pixel)(int64_t nside, int order, int nest, int units, const double *a,
+                           const double *b, int64_t *pix, int n);
+    void (*pixel_to_angle)(int64_t nside, int order, int nest, int units, const int64_t *pix,
+                           double *a, double *b, int n);
+    void (*vector_to_pixel)(int64_t nside, int order, int nest, const double *x,
+                            const double *y, const double *z, int64_t *pix, int n);
+    void (*pixel_to_vector)(int64_t nside, int order, int nest, const int64_t *pix, double *x,
+                            double *y, double *z, int n);
+    void (*nest_to_ring)(int64_t nside, int order, const int64_t *pix, int64_t *out, int n);
+    /* This is NULL if it would be slower than ring2nest(). */
+    void (*ring_to_nest)(int64_t nside, int order, const int64_t *pix, int64_t *out, int n);
+} hpg_kernels;
+
+/* The selected kernels. */
+extern const hpg_kernels *hpg_active_kernels;
+
+/* Select kernels by name, or the best ones for this cpu if name is NULL. Returns 0 if there
+   are none with this name, or if the cpu does not support them. */
+int hpg_select_kernels(const char *name);
+
+/* The names of the kernels that this cpu supports, from slowest to fastest; NULL after the
+   last one. */
+const char *hpg_kernels_name(int index);
+
 #endif

@@ -33,25 +33,41 @@
 /*
  * These are written as branch-free loops in plain C, so that the compiler can vectorize them
  * for whichever instruction set is enabled. Both sides of each branch of the scalar code in
- * healpix_geom.c are computed, and the right one is selected. This file must be compiled with
- * the flags in setup.py: contracting a * b + c elsewhere would change the rounding, and errno
- * handling prevents sqrt() from being vectorized.
+ * healpix_geom.c are computed, and the right one is selected. See hpgeom_vectorized.h for what
+ * is allowed here, so that the results do not depend on the compiler or the cpu.
  */
 
 #include "hpgeom_vectorized.h"
 
-#if HPG_VECTORIZED
-
 #include <float.h>
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "healpix_geom.h"
 
-#define FMA __builtin_fma
+#ifndef HPG_KERNELS
+#define HPG_KERNELS baseline
+#endif
+#define HPG_CONCAT_(a, b) a##b
+#define HPG_CONCAT(a, b) HPG_CONCAT_(a, b)
+#define HPG_STRING_(a) #a
+#define HPG_STRING(a) HPG_STRING_(a)
+
 /* always inline, so that the loops below can be vectorized */
+#if defined(_MSC_VER)
+#define AI static __forceinline
+#define R __restrict
+#else
 #define AI static inline __attribute__((always_inline))
+#define R restrict
+#endif
+
 #define SEL(c, a, b) ((c) ? (a) : (b))
+
+/* The product of two integers in [0, 2^32); 64-bit multiplies are slow or missing in SIMD. */
+#define M32(a, b) ((int64_t)((uint64_t)(uint32_t)(a) * (uint32_t)(b)))
+
 AI double b2d(uint64_t i) {
     double d;
     memcpy(&d, &i, 8);
@@ -64,39 +80,62 @@ AI uint64_t d2b(double d) {
     return i;
 }
 
-/* int64<->double for |values| < 2^51: works on AVX2, which has no such instructions */
-#if defined(__x86_64__) && !defined(__AVX512DQ__)
-AI int64_t ftoi(double x) { return (int64_t)(d2b(floor(x) + 0x1.8p52) - d2b(0x1.8p52)); }
-AI double itof(int64_t i) { return b2d((uint64_t)i + d2b(0x1.8p52)) - 0x1.8p52; }
+/* Adding this (1.5 * 2^52) leaves the integer part of a double in its lowest bits. */
+#define MAGIC 6755399441055744.0
+
+/* floor(x) for |x| < 2^51; there is no instruction for this before SSE4.1 */
+AI double vfloor(double x) {
+#if (defined(__x86_64__) && !defined(__SSE4_1__)) || defined(_MSC_VER)
+    double t = (x + MAGIC) - MAGIC;
+    return t - SEL(t > x, 1.0, 0.0);
+#else
+    return floor(x);
+#endif
+}
+
+/* int64<->double for |values| < 2^51; x86 only has instructions for these with AVX512DQ */
+#if (defined(__x86_64__) && !defined(__AVX512DQ__)) || defined(_MSC_VER)
+AI int64_t ftoi(double x) { return (int64_t)(d2b(vfloor(x) + MAGIC) - d2b(MAGIC)); }
+AI double itof(int64_t i) { return b2d((uint64_t)i + d2b(MAGIC)) - MAGIC; }
+/* and for any value in [0, 2^63): only the last addition is rounded */
+AI double itof_big(int64_t i) {
+    return itof((int64_t)((uint64_t)i >> 32)) * 4294967296.0 + itof(i & 0xffffffffll);
+}
 #else
 AI int64_t ftoi(double x) { return (int64_t)x; }
 AI double itof(int64_t i) { return (double)i; }
+AI double itof_big(int64_t i) { return (double)i; }
 #endif
+
+/* The integer square root. */
+AI int64_t visqrt(int64_t i) {
+    int64_t s = ftoi(sqrt(itof_big(i) + 0.5));
+    s -= SEL(M32(s, s) > i, 1, 0);
+    return s + SEL(M32(s + 1, s + 1) <= i, 1, 0);
+}
 
 /* sin and cos for |x| < ~100 (fdlibm polynomials) */
 AI void vsincos(double x, double *s, double *c) {
-    double t = x * 0x1.45f306dc9c883p-1 + 0x1.8p52, n = t - 0x1.8p52;
+    /* subtract a multiple of pi/2, in two parts; the first has 33 bits so that n * part is
+       exact */
+    double t = x * 6.36619772367581382433e-01 + MAGIC, n = t - MAGIC;
     uint64_t q = d2b(t);
-    double r = FMA(-n, 0x1.921fb54442d18p0, x), w0 = -n * 0x1.1a62633145c07p-54, y = r + w0,
-           e = (r - y) + w0;
+    double r = x - n * 1.57079632673412561417e+00, w0 = -n * 6.07710050650619224932e-11,
+           y = r + w0, e = (r - y) + w0;
     double z = y * y;
-    double ps = FMA(z,
-                    FMA(z,
-                        FMA(z, FMA(z, 1.58969099521155010221e-10, -2.50507602534068634195e-08),
-                            2.75573137070700676789e-06),
-                        -1.98412698298579493134e-04),
-                    8.33333333332248946124e-03);
+    double ps = 1.58969099521155010221e-10;
+    ps = z * ps + -2.50507602534068634195e-08;
+    ps = z * ps + 2.75573137070700676789e-06;
+    ps = z * ps + -1.98412698298579493134e-04;
+    ps = z * ps + 8.33333333332248946124e-03;
     double v = z * y,
            sn = y - ((z * (0.5 * e - v * ps) - e) - v * -1.66666666666666324348e-01);
-    double pc =
-        z * FMA(z,
-                FMA(z,
-                    FMA(z,
-                        FMA(z, FMA(z, -1.13596475577881948265e-11, 2.08757232129817482790e-09),
-                            -2.75573143513906633035e-07),
-                        2.48015872894767294178e-05),
-                    -1.38888888888741095749e-03),
-                4.16666666666666019037e-02);
+    double pc = -1.13596475577881948265e-11;
+    pc = z * pc + 2.08757232129817482790e-09;
+    pc = z * pc + -2.75573143513906633035e-07;
+    pc = z * pc + 2.48015872894767294178e-05;
+    pc = z * pc + -1.38888888888741095749e-03;
+    pc = z * (z * pc + 4.16666666666666019037e-02);
     double hz = 0.5 * z, w = 1.0 - hz, cs = w + (((1.0 - w) - hz) + (z * pc - y * e));
     double a = SEL(q & 1, cs, sn), b = SEL(q & 1, sn, cs);
     *s = b2d(d2b(a) ^ ((q & 2) << 62));
@@ -109,22 +148,17 @@ AI double vatan2p(double y, double x) {
     int big = mn > 0.4142135623730950488 * mx;
     double num = SEL(big, mn - mx, mn), den = SEL(big, mx + mn, mx), t = num / den, z = t * t,
            w = z * z;
-    double s1 =
-        z * FMA(w,
-                FMA(w,
-                    FMA(w,
-                        FMA(w, FMA(w, 1.62858201153657823623e-02, 4.97687799461593236017e-02),
-                            6.66107313738753120669e-02),
-                        9.09088713343650656196e-02),
-                    1.42857142725034663711e-01),
-                3.33333333333329318027e-01);
-    double s2 =
-        w * FMA(w,
-                FMA(w,
-                    FMA(w, FMA(w, -3.65315727442169155270e-02, -5.83357013379057348645e-02),
-                        -7.69187620504482999495e-02),
-                    -1.11111104054623557880e-01),
-                -1.99999999998764832476e-01);
+    double s1 = 1.62858201153657823623e-02;
+    s1 = w * s1 + 4.97687799461593236017e-02;
+    s1 = w * s1 + 6.66107313738753120669e-02;
+    s1 = w * s1 + 9.09088713343650656196e-02;
+    s1 = w * s1 + 1.42857142725034663711e-01;
+    s1 = z * (w * s1 + 3.33333333333329318027e-01);
+    double s2 = -3.65315727442169155270e-02;
+    s2 = w * s2 + -5.83357013379057348645e-02;
+    s2 = w * s2 + -7.69187620504482999495e-02;
+    s2 = w * s2 + -1.11111104054623557880e-01;
+    s2 = w * (w * s2 + -1.99999999998764832476e-01);
     /* result = base +- (t - t*(s1+s2)) with base a multiple of pi/4 */
     double c = t * (s1 + s2);
     int swap = !(ax > y), neg = x < 0;
@@ -135,7 +169,7 @@ AI double vatan2p(double y, double x) {
     sg = SEL(swap, -sg, sg);
     k = SEL(neg, 4.0 - k, k);
     sg = SEL(neg, -sg, sg);
-    double hi = k * 0x1.921fb54442d18p-1, lo = k * 0x1.1a62633145c07p-55;
+    double hi = k * 7.85398163397448278999e-01, lo = k * 3.06161699786838301793e-17;
     t *= sg;
     c *= sg;
     return hi - ((c - lo) - t);
@@ -158,17 +192,23 @@ AI uint64_t vcompress(uint64_t v) {
     return (v ^ (v >> 16)) & 0xffffffffull;
 }
 
-/* pixel from z, sin(theta) and tt = phi/(pi/2) in [0,4] */
-AI int64_t vloc2nest(double ns, int64_t nside, int64_t order, double z, double sth,
-                     double tt) {
+/* Shift of a non-negative integer; AVX2 does not have arithmetic shifts of int64. */
+AI int64_t shr(int64_t v, int s) { return (int64_t)((uint64_t)v >> s); }
+
+AI int64_t xyf_to_nest(int order, int64_t ix, int64_t iy, int64_t f) {
+    return (int64_t)(((uint64_t)f << (2 * order)) + vspread(ix) + (vspread(iy) << 1));
+}
+
+/* Nest pixel from z, sin(theta) and tt = phi/(pi/2) in [0,4] */
+AI int64_t loc_to_nest(double ns, int64_t nside, int order, double z, double sth, double tt) {
     tt = SEL(tt >= 4.0, tt - 4.0, tt);
     double za = fabs(z);
     int64_t eq = za <= HPG_TWOTHIRD, north = z >= 0;
     double t1 = ns * (0.5 + tt), t2 = ns * (z * 0.75);
-    double ft = floor(tt), tp = tt - ft, tmp = ns * sth * sqrt(3.0 / (1.0 + za));
+    double ft = vfloor(tt), tp = tt - ft, tmp = ns * sth * sqrt(3.0 / (1.0 + za));
     int64_t jp = ftoi(SEL(eq, t1 - t2, tp * tmp)),
             jm = ftoi(SEL(eq, t1 + t2, (1.0 - tp) * tmp)), m = nside - 1;
-    int64_t ifp = jp >> order, ifm = jm >> order, fix = (ifp > 4) | (ifm > 4);
+    int64_t ifp = shr(jp, order), ifm = shr(jm, order), fix = (ifp > 4) | (ifm > 4);
     ifp -= 4 * fix;
     ifm -= 4 * fix;
     int64_t fe = SEL(ifp == ifm, ifp | 4, SEL(ifp < ifm, ifp, ifm + 8));
@@ -176,22 +216,23 @@ AI int64_t vloc2nest(double ns, int64_t nside, int64_t order, double z, double s
     int64_t ix = SEL(eq, jm & m, SEL(north, m - pm, pp)),
             iy = SEL(eq, m - (jp & m), SEL(north, m - pp, pm));
     int64_t f = SEL(eq, fe, SEL(north, nt, nt + 8));
-    return (int64_t)(((uint64_t)f << (2 * order)) + vspread(ix) + (vspread(iy) << 1));
+    return xyf_to_nest(order, ix, iy, f);
 }
 
-AI int64_t vloc2ring(double ns, int64_t nside, double z, double sth,
-                     double tt) { /* power of 2 nside */
+/* As above, for the ring pixel, for any nside */
+AI int64_t loc_to_ring(double ns, int64_t nside, double z, double sth, double tt) {
     tt = SEL(tt >= 4.0, tt - 4.0, tt);
     double za = fabs(z);
     int64_t eq = za <= HPG_TWOTHIRD, north = z > 0;
-    double t1 = ns * (0.5 + tt), t2 = ns * z * 0.75, tp = tt - floor(tt),
+    double t1 = ns * (0.5 + tt), t2 = ns * z * 0.75, tp = tt - vfloor(tt),
            tmp = ns * sth * sqrt(3.0 / (1.0 + za));
     int64_t jp = ftoi(SEL(eq, t1 - t2, tp * tmp)),
             jm = ftoi(SEL(eq, t1 + t2, (1.0 - tp) * tmp));
     int64_t nl4 = 4 * nside, ir = nside + 1 + jp - jm, ks = 1 - (ir & 1);
-    int64_t ip = ((jp + jm - nside + ks + 1 + 2 * nl4) >> 1) & (nl4 - 1);
-/* 64-bit multiplies are slow or missing in SIMD: ring < 2^30, so use 32x32 */
-#define M32(a, b) ((int64_t)((uint64_t)(uint32_t)(a) * (uint32_t)(b)))
+    int64_t ip = shr(jp + jm - nside + ks + 1 + 2 * nl4, 1);
+    ip -= nl4;
+    ip += SEL(ip < 0, nl4, 0);
+    ip -= SEL(ip >= nl4, nl4, 0);
     int64_t e = 2 * nside * (nside - 1) + M32(ir - 1, nl4) + ip;
     int64_t r = jp + jm + 1, ip2 = ftoi(tt * itof(r));
     int64_t pol =
@@ -199,36 +240,121 @@ AI int64_t vloc2ring(double ns, int64_t nside, double z, double sth,
     return SEL(eq, e, pol);
 }
 
-AI void vnest2loc(double ns, int64_t nside, int64_t order, double f1, double f2, int64_t pix,
-                  double *z, double *sth, double *phi) {
-    int64_t f = pix >> (2 * order), p = pix & (nside * nside - 1), ix = vcompress(p),
+/*
+ * The position of a pixel on its ring.  The center of the pixel is at phi = t * (pi/4) / nr.
+ * These integers are the same for the nest and ring pixel numbers of any given pixel, and so
+ * are its coordinates.
+ */
+typedef struct ring_loc {
+    int64_t north, south; /* in one of the polar caps? */
+    int64_t ring;         /* number of the ring, counted from the north pole */
+    int64_t nr;           /* a quarter of the pixels in the ring */
+    int64_t t;
+} ring_loc;
+
+AI ring_loc nest_to_loc(int64_t nside, int order, int64_t pix) {
+    int64_t f = shr(pix, 2 * order), p = pix & (nside * nside - 1), ix = vcompress(p),
             iy = vcompress((uint64_t)p >> 1);
     int64_t g = f >> 2, jr = ((2 + g) << order) - ix - iy - 1, jpll = 2 * (f & 3) + (g != 1);
-    int64_t n = jr < nside, s = jr > 3 * nside, nr = SEL(n, jr, SEL(s, 4 * nside - jr, nside));
-    double dn = itof(nr), tmp = dn * dn * f2, ze = itof(2 * nside - jr) * f1;
-    *z = SEL(n, 1.0 - tmp, SEL(s, tmp - 1.0, ze));
-    *sth = sqrt(SEL(n | s, tmp * (2.0 - tmp), (1.0 - ze) * (1.0 + ze)));
+    int64_t n = jr < nside, s = jr > 3 * nside;
+    int64_t nr = SEL(n, jr, SEL(s, 4 * nside - jr, nside));
     int64_t t = M32(jpll, nr) + ix - iy;
     t += SEL(t < 0, 8 * nr, 0);
-    *phi = (0.5 * HPG_HALFPI * itof(t)) / dn;
+    ring_loc loc = {n, s, jr, nr, t};
+    return loc;
 }
 
-int vec_check_lonlat(const double *l, const double *b, int n) {
-    int64_t bad = 0;
-    for (int i = 0; i < n; i++) {
-        double t = b[i] * HPG_D2R;
-        bad |= !((fabs(l[i]) <= 720.0) & (t >= -HPG_HALFPI) & (t <= HPG_HALFPI));
+AI ring_loc ring_to_loc(int64_t nside, int order, int pow2, int64_t pix) {
+    int64_t npix = 12 * nside * nside, ncap = 2 * nside * (nside - 1), nl4 = 4 * nside;
+    int64_t n = pix < ncap, s = pix >= npix - ncap;
+    /* polar caps, counting pixels from the closest pole */
+    int64_t ic = SEL(s, npix - pix, pix + 1), r = shr(1 + visqrt(2 * ic - 1), 1);
+    int64_t pos = ic - 2 * M32(r, r - 1), iphi = SEL(s, 4 * r + 1 - pos, pos);
+    /* equatorial region */
+    int64_t ip = pix - ncap, q, rem;
+    if (pow2) {
+        q = shr(ip, order + 2);
+        rem = ip & (nl4 - 1);
+    } else {
+        ip = SEL(n | s, 0, ip);
+        q = ftoi(itof_big(ip) / itof(nl4));
+        rem = ip - M32(q, nl4);
+        int64_t lo = SEL(rem < 0, 1, 0), hi = SEL(rem >= nl4, 1, 0);
+        q += hi - lo;
+        rem += SEL(rem < 0, nl4, 0) - SEL(rem >= nl4, nl4, 0);
     }
-    return !bad;
+    int64_t ring = q + nside, te = 2 * rem + 1 - ((ring + nside) & 1);
+    ring_loc loc = {n, s, SEL(n, r, SEL(s, nl4 - r, ring)), SEL(n | s, r, nside),
+                    SEL(n | s, 2 * iphi - 1, te)};
+    return loc;
 }
 
-int vec_check_pixels(const int64_t *p, int64_t np, int n) {
+/* f1 and f2 are as in healpix_info */
+AI void loc_to_zsphi(int64_t nside, double f1, double f2, const ring_loc *loc, double *z,
+                     double *sth, double *phi) {
+    int64_t cap = loc->north | loc->south;
+    double dn = itof(loc->nr), tmp = dn * dn * f2, ze = itof(2 * nside - loc->ring) * f1;
+    *z = SEL(loc->north, 1.0 - tmp, SEL(loc->south, tmp - 1.0, ze));
+    *sth = sqrt(SEL(cap, tmp * (2.0 - tmp), (1.0 - ze) * (1.0 + ze)));
+    *phi = (0.5 * HPG_HALFPI * itof(loc->t)) / dn;
+}
+
+AI int64_t loc_to_ring_pixel(int64_t nside, const ring_loc *loc) {
+    int64_t nr = loc->nr, cap = loc->north | loc->south;
+    int64_t ks = SEL(cap, 0, (loc->ring - nside) & 1);
+    int64_t before = SEL(loc->north, 2 * M32(nr, nr - 1),
+                         SEL(loc->south, 12 * nside * nside - 2 * M32(nr, nr + 1),
+                             2 * nside * (nside - 1) + M32(loc->ring - nside, 4 * nside)));
+    return before + shr(loc->t + 1 + ks, 1) - 1;
+}
+
+#ifdef __AVX2__
+AI int64_t loc_to_nest_pixel(int64_t nside, int order, const ring_loc *loc) {
+    int64_t nr = loc->nr, cap = loc->north | loc->south;
+    int64_t ks = SEL(cap, 0, (loc->ring - nside) & 1);
+    int64_t i = shr(loc->t + 1 + ks, 1) - 1; /* position in the ring, from 0 */
+    /* the face */
+    int64_t fc = SEL(i >= nr, 1, 0) + SEL(i >= 2 * nr, 1, 0) + SEL(i >= 3 * nr, 1, 0);
+    int64_t j = loc->ring - nside;
+    int64_t ifm = shr(SEL(cap, 0, i - shr(j + 1, 1) + nside), order),
+            ifp = shr(SEL(cap, 0, i - shr(2 * nside + 1 - j, 1) + nside), order);
+    int64_t fe = SEL(ifp == ifm, ifp | 4, SEL(ifp < ifm, ifp, ifm + 8));
+    int64_t f = SEL(loc->north, fc, SEL(loc->south, fc + 8, fe));
+    int64_t g = f >> 2, jpll = 2 * (f & 3) + (g != 1);
+    /* the position in the face */
+    int64_t irt = loc->ring - ((2 + g) << order) + 1;
+    int64_t ipt = loc->t - M32(jpll, nr);
+    ipt -= SEL(ipt >= 2 * nside, 8 * nside, 0);
+    return xyf_to_nest(order, shr(ipt - irt, 1), shr(-ipt - irt, 1), f);
+}
+#endif
+
+static int check_angles(int units, const double *a, const double *b, int n) {
+    int64_t bad = 0, wrap = 0;
+    if (units == ANGLE_THETAPHI) {
+        for (int i = 0; i < n; i++) {
+            bad |= !((fabs(b[i]) <= DBL_MAX) & (a[i] >= 0.0) & (a[i] <= HPG_PI));
+            wrap |= !(fabs(b[i]) <= 4.0 * HPG_PI);
+        }
+    } else {
+        double scale = (units == ANGLE_LONLAT_DEG) ? HPG_D2R : 1.0;
+        double limit = (units == ANGLE_LONLAT_DEG) ? 720.0 : 4.0 * HPG_PI;
+        for (int i = 0; i < n; i++) {
+            double t = b[i] * scale;
+            bad |= !((fabs(a[i]) <= DBL_MAX) & (t >= -HPG_HALFPI) & (t <= HPG_HALFPI));
+            wrap |= !(fabs(a[i]) <= limit);
+        }
+    }
+    return (bad ? ANGLE_BAD : 0) | (wrap ? ANGLE_WRAP : 0);
+}
+
+static int check_pixels(const int64_t *p, int64_t np, int n) {
     int64_t bad = 0;
     for (int i = 0; i < n; i++) bad |= ((uint64_t)p[i] >= (uint64_t)np);
     return !bad;
 }
 
-int vec_check_vectors(const double *x, const double *y, const double *z, int n) {
+static int check_vectors(const double *x, const double *y, const double *z, int n) {
     int64_t bad = 0;
     for (int i = 0; i < n; i++) {
         double r = x[i] * x[i] + y[i] * y[i] + z[i] * z[i];
@@ -237,66 +363,160 @@ int vec_check_vectors(const double *x, const double *y, const double *z, int n) 
     return !bad;
 }
 
-#define R restrict
-void vec_lonlat_to_nest(int64_t nside, int64_t o, const double *R lon, const double *R lat,
-                        int64_t *R p, int n) {
-    double ns = nside;
+/* In the loops below the flags are constants, so there is one loop for each combination. */
+
+AI void angle_to_pixel_loop(int64_t nside, int order, const int nest, const int units,
+                            const double *R a, const double *R b, int64_t *R p, int n) {
+    double ns = (double)nside;
     for (int i = 0; i < n; i++) {
-        double s, c;
-        vsincos(HPG_HALFPI - lat[i] * HPG_D2R, &s, &c);
-        double x = lon[i] * HPG_D2R * HPG_INV_HALFPI;
-        x -= 4.0 * floor(0.25 * x);
-        p[i] = vloc2nest(ns, nside, o, c, s, x);
+        double s, c, theta, x;
+        if (units == ANGLE_LONLAT_DEG) {
+            theta = HPG_HALFPI - b[i] * HPG_D2R;
+            x = a[i] * HPG_D2R * HPG_INV_HALFPI;
+        } else if (units == ANGLE_LONLAT_RAD) {
+            theta = HPG_HALFPI - b[i];
+            x = a[i] * HPG_INV_HALFPI;
+        } else {
+            theta = a[i];
+            x = b[i] * HPG_INV_HALFPI;
+        }
+        vsincos(theta, &s, &c);
+        x -= 4.0 * vfloor(0.25 * x);
+        p[i] = nest ? loc_to_nest(ns, nside, order, c, s, x) : loc_to_ring(ns, nside, c, s, x);
     }
 }
 
-void vec_lonlat_to_ring(int64_t nside, const double *R lon, const double *R lat, int64_t *R p,
-                        int n) {
-    double ns = nside;
+static void angle_to_pixel(int64_t nside, int order, int nest, int units, const double *a,
+                           const double *b, int64_t *p, int n) {
+#define CASE(u)                                              \
+    if (nest)                                                \
+        angle_to_pixel_loop(nside, order, 1, u, a, b, p, n); \
+    else                                                     \
+        angle_to_pixel_loop(nside, order, 0, u, a, b, p, n);
+    if (units == ANGLE_LONLAT_DEG) {
+        CASE(ANGLE_LONLAT_DEG)
+    } else if (units == ANGLE_LONLAT_RAD) {
+        CASE(ANGLE_LONLAT_RAD)
+    } else {
+        CASE(ANGLE_THETAPHI)
+    }
+#undef CASE
+}
+
+/* kind is 0 for nest; for ring it is 1 if nside is a power of 2 and otherwise 2 */
+AI ring_loc pixel_to_loc(int64_t nside, int order, const int kind, int64_t pix) {
+    return (kind == 0) ? nest_to_loc(nside, order, pix)
+                       : ring_to_loc(nside, order, kind == 1, pix);
+}
+
+AI void pixel_to_angle_loop(int64_t nside, int order, const int kind, const int units,
+                            const int64_t *R p, double *R a, double *R b, int n) {
+    double ns = (double)nside, f2 = 4. / (12. * ns * ns), f1 = 2 * ns * f2;
     for (int i = 0; i < n; i++) {
-        double s, c;
-        vsincos(HPG_HALFPI - lat[i] * HPG_D2R, &s, &c);
-        double x = lon[i] * HPG_D2R * HPG_INV_HALFPI;
-        x -= 4.0 * floor(0.25 * x);
-        p[i] = vloc2ring(ns, nside, c, s, x);
+        double z, s, phi;
+        ring_loc loc = pixel_to_loc(nside, order, kind, p[i]);
+        loc_to_zsphi(nside, f1, f2, &loc, &z, &s, &phi);
+        double theta = vatan2p(s, z);
+        if (units == ANGLE_LONLAT_DEG) {
+            a[i] = phi * HPG_R2D;
+            b[i] = (HPG_HALFPI - theta) * HPG_R2D;
+        } else if (units == ANGLE_LONLAT_RAD) {
+            a[i] = phi;
+            b[i] = HPG_HALFPI - theta;
+        } else {
+            a[i] = theta;
+            b[i] = phi;
+        }
     }
 }
 
-void vec_nest_to_lonlat(int64_t nside, int64_t o, const int64_t *R p, double *R lon,
-                        double *R lat, int n) {
-    double ns = nside, f2 = 4. / (12. * ns * ns), f1 = 2 * ns * f2;
+static void pixel_to_angle(int64_t nside, int order, int nest, int units, const int64_t *p,
+                           double *a, double *b, int n) {
+#define CASE(u)                                              \
+    if (nest)                                                \
+        pixel_to_angle_loop(nside, order, 0, u, p, a, b, n); \
+    else if (order >= 0)                                     \
+        pixel_to_angle_loop(nside, order, 1, u, p, a, b, n); \
+    else                                                     \
+        pixel_to_angle_loop(nside, order, 2, u, p, a, b, n);
+    if (units == ANGLE_LONLAT_DEG) {
+        CASE(ANGLE_LONLAT_DEG)
+    } else if (units == ANGLE_LONLAT_RAD) {
+        CASE(ANGLE_LONLAT_RAD)
+    } else {
+        CASE(ANGLE_THETAPHI)
+    }
+#undef CASE
+}
+
+AI void vector_to_pixel_loop(int64_t nside, int order, const int nest, const double *R x,
+                             const double *R y, const double *R z, int64_t *R p, int n) {
+    double ns = (double)nside;
     for (int i = 0; i < n; i++) {
-        double z, s, ph;
-        vnest2loc(ns, nside, o, f1, f2, p[i], &z, &s, &ph);
-        lon[i] = ph * HPG_R2D;
-        lat[i] = (HPG_HALFPI - vatan2p(s, z)) * HPG_R2D;
+        double r2 = x[i] * x[i] + y[i] * y[i], xl = 1.0 / sqrt(r2 + z[i] * z[i]),
+               phi = vatan2p(fabs(y[i]), x[i]);
+        phi = SEL((x[i] == 0) & (y[i] == 0), 0.0, phi);
+        double t = phi * HPG_INV_HALFPI;
+        t = SEL(y[i] < 0, 4.0 - t, t);
+        double nz = z[i] * xl, sth = sqrt(r2) * xl;
+        p[i] = nest ? loc_to_nest(ns, nside, order, nz, sth, t)
+                    : loc_to_ring(ns, nside, nz, sth, t);
     }
 }
 
-void vec_nest_to_vector(int64_t nside, int64_t o, const int64_t *R p, double *R x, double *R y,
-                        double *R zz, int n) {
-    double ns = nside, f2 = 4. / (12. * ns * ns), f1 = 2 * ns * f2;
+static void vector_to_pixel(int64_t nside, int order, int nest, const double *x,
+                            const double *y, const double *z, int64_t *p, int n) {
+    if (nest)
+        vector_to_pixel_loop(nside, order, 1, x, y, z, p, n);
+    else
+        vector_to_pixel_loop(nside, order, 0, x, y, z, p, n);
+}
+
+AI void pixel_to_vector_loop(int64_t nside, int order, const int kind, const int64_t *R p,
+                             double *R x, double *R y, double *R zz, int n) {
+    double ns = (double)nside, f2 = 4. / (12. * ns * ns), f1 = 2 * ns * f2;
     for (int i = 0; i < n; i++) {
-        double z, s, ph, sp, cp;
-        vnest2loc(ns, nside, o, f1, f2, p[i], &z, &s, &ph);
-        vsincos(ph, &sp, &cp);
+        double z, s, phi, sp, cp;
+        ring_loc loc = pixel_to_loc(nside, order, kind, p[i]);
+        loc_to_zsphi(nside, f1, f2, &loc, &z, &s, &phi);
+        vsincos(phi, &sp, &cp);
         x[i] = s * cp;
         y[i] = s * sp;
         zz[i] = z;
     }
 }
 
-void vec_vector_to_nest(int64_t nside, int64_t o, const double *R x, const double *R y,
-                        const double *R z, int64_t *R p, int n) {
-    double ns = nside;
+static void pixel_to_vector(int64_t nside, int order, int nest, const int64_t *p, double *x,
+                            double *y, double *z, int n) {
+    if (nest)
+        pixel_to_vector_loop(nside, order, 0, p, x, y, z, n);
+    else if (order >= 0)
+        pixel_to_vector_loop(nside, order, 1, p, x, y, z, n);
+    else
+        pixel_to_vector_loop(nside, order, 2, p, x, y, z, n);
+}
+
+static void nest_to_ring(int64_t nside, int order, const int64_t *R p, int64_t *R out, int n) {
     for (int i = 0; i < n; i++) {
-        double r2 = x[i] * x[i] + y[i] * y[i], xl = 1.0 / sqrt(r2 + z[i] * z[i]),
-               ph = vatan2p(fabs(y[i]), x[i]);
-        ph = SEL(r2 == 0, 0.0, ph);
-        double t = ph * HPG_INV_HALFPI;
-        t = SEL(y[i] < 0, 4.0 - t, t);
-        p[i] = vloc2nest(ns, nside, o, z[i] * xl, sqrt(r2) * xl, t);
+        ring_loc loc = nest_to_loc(nside, order, p[i]);
+        out[i] = loc_to_ring_pixel(nside, &loc);
     }
 }
 
-#endif /* HPG_VECTORIZED */
+#ifdef __AVX2__
+static void ring_to_nest(int64_t nside, int order, const int64_t *R p, int64_t *R out, int n) {
+    for (int i = 0; i < n; i++) {
+        ring_loc loc = ring_to_loc(nside, order, 1, p[i]);
+        out[i] = loc_to_nest_pixel(nside, order, &loc);
+    }
+}
+#else
+/* With only 2 values per vector, the scalar code is faster (the results are the same). */
+#define ring_to_nest NULL
+#endif
+
+extern const hpg_kernels HPG_CONCAT(hpg_kernels_, HPG_KERNELS);
+const hpg_kernels HPG_CONCAT(hpg_kernels_, HPG_KERNELS) = {
+    HPG_STRING(HPG_KERNELS), check_angles,    check_pixels,    check_vectors, angle_to_pixel,
+    pixel_to_angle,          vector_to_pixel, pixel_to_vector, nest_to_ring,  ring_to_nest,
+};

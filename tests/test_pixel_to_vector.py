@@ -27,9 +27,9 @@ def test_pixel_to_vector(nside, scheme):
     x_hpgeom, y_hpgeom, z_hpgeom = hpgeom.pixel_to_vector(nside, pix, nest=nest)
     x_healpy, y_healpy, z_healpy = hp.pix2vec(nside, pix, nest=nest)
 
-    np.testing.assert_array_equal(x_hpgeom, x_healpy)
-    np.testing.assert_array_equal(y_hpgeom, y_healpy)
-    np.testing.assert_array_equal(z_hpgeom, z_healpy)
+    np.testing.assert_allclose(x_hpgeom, x_healpy, rtol=0.0, atol=3e-15)
+    np.testing.assert_allclose(y_hpgeom, y_healpy, rtol=0.0, atol=3e-15)
+    np.testing.assert_allclose(z_hpgeom, z_healpy, rtol=0.0, atol=3e-15)
 
 
 @pytest.mark.parametrize("size", [1_001, 10_000_001])

@@ -1,25 +1,20 @@
 """Benchmark the hpgeom array functions and queries, and compare builds.
 
 This only uses the public functions, so it can be run on any version of hpgeom. To compare the
-optimization and optimization_vectorized branches on x86-64 linux, first build them:
+optimization and optimization_vectorized branches, first build them:
 
     repo=git+https://github.com/LSSTDESC/hpgeom
     pip install --no-deps --no-cache-dir --target builds/optimization $repo@optimization
-    CFLAGS="-O2 -fPIC -ffp-contract=off -march=x86-64-v3" \\
-        pip install --no-deps --no-cache-dir --target builds/avx2 $repo@optimization_vectorized
-    CFLAGS="-O2 -fPIC -ffp-contract=off -march=x86-64-v4 -mprefer-vector-width=512" \\
-        pip install --no-deps --no-cache-dir --target builds/avx512 $repo@optimization_vectorized
+    pip install --no-deps --no-cache-dir --target builds/vectorized $repo@optimization_vectorized
 
-CFLAGS must include -O2 because it replaces the default flags. The avx512 build will crash on
-CPUs without AVX-512 (e.g. AMD Milan). Then run each build, on the same node, and compare:
+One build has the kernels for every instruction set, and the best one for the CPU is selected
+when hpgeom is imported. Set HPGEOM_KERNELS to baseline, avx2, or avx512 to use a different one.
+Run everything on the same node, and compare:
 
     PYTHONPATH=builds/optimization python benchmark.py -o optimization.json
-    PYTHONPATH=builds/avx2 python benchmark.py -o avx2.json
-    python benchmark.py --compare optimization.json avx2.json
-
-To only compare the sort used for ring-ordered queries with the numpy sort, use --only Sorting.
-This needs the optimization branch or later: before that the queries already used the numpy sort,
-and nest_to_ring() had an overhead that makes the comparison misleading.
+    HPGEOM_KERNELS=avx2 PYTHONPATH=builds/vectorized python benchmark.py -o avx2.json
+    PYTHONPATH=builds/vectorized python benchmark.py -o best.json
+    python benchmark.py --compare optimization.json avx2.json best.json
 
 Times are the fastest of several repeats, in one thread unless noted. Use --threads to also
 time multiple threads, e.g. --threads 1,8,32. Run on an otherwise idle node if possible.
@@ -38,8 +33,6 @@ import numpy as np
 
 NSIDE = 4096
 N_SMALL_QUERIES = 100
-SORT_GROUP = f'Sorting ring queries, nside {NSIDE}'
-SORT_WIDTHS = (0.3, 1, 3, 10, 30)
 
 
 def get_info(label):
@@ -47,8 +40,11 @@ def get_info(label):
     import hpgeom
     from hpgeom import _hpgeom
 
-    with open(_hpgeom.__file__, 'rb') as f:
-        vectorized = b'vec_nest_to_vector' in f.read()
+    if hasattr(_hpgeom, '_get_kernels'):
+        active, available = _hpgeom._get_kernels()
+        kernels = f'{active} (available: {", ".join(available)})'
+    else:
+        kernels = 'none'
 
     model, flags = platform.processor() or platform.machine(), ''
     if os.path.exists('/proc/cpuinfo'):
@@ -64,7 +60,7 @@ def get_info(label):
         'label': label,
         'hpgeom': getattr(hpgeom, '__version__', 'unknown'),
         'path': os.path.dirname(hpgeom.__file__),
-        'vectorized kernels': 'compiled in' if vectorized else 'not compiled in',
+        'vectorized kernels': kernels,
         'cpu': model,
         'cpu supports': flags or 'unknown',
         'python': platform.python_version(),
@@ -181,27 +177,6 @@ def make_benchmarks(size, thread_counts):
                 }.items():
                     add(group, f'{name}, {suffix}', repeat(func), N_SMALL_QUERIES)
 
-    # Large ring-ordered boxes, ellipses and non-convex polygons are nest queries that are
-    # converted to ring and sorted. Compare them to the same steps using the numpy sort.
-    for width in SORT_WIDTHS:
-        box = (NSIDE, 10, 10 + width, 5, 5 + width)
-        nest_pix = hpgeom.query_box(*box)
-        ring_pix = hpgeom.nest_to_ring(NSIDE, nest_pix)
-
-        def query_with_numpy_sort(box=box):
-            pix = hpgeom.nest_to_ring(NSIDE, hpgeom.query_box(*box))
-            pix.sort()
-            return pix
-
-        for name, func in {
-            'ring query': lambda box=box: hpgeom.query_box(*box, nest=False),
-            'ring query using numpy sort': query_with_numpy_sort,
-            'nest query': lambda box=box: hpgeom.query_box(*box),
-            'nest_to_ring': lambda pix=nest_pix: hpgeom.nest_to_ring(NSIDE, pix),
-            'numpy sort': lambda pix=ring_pix: np.sort(pix),
-        }.items():
-            add(SORT_GROUP, f'box, {width} deg: {name}', func)
-
     def run_queries(func, n_threads, n_query=32):
         def run():
             with ThreadPoolExecutor(n_threads) as executor:
@@ -254,29 +229,6 @@ def format_time(seconds):
     return f'{seconds*1e9:.0f} ns'
 
 
-def print_sort_summary(run):
-    """Estimate the time of the sort in hpgeom, and compare it to the numpy sort."""
-    def get(width, name):
-        return run['results'][f'{SORT_GROUP}|box, {width} deg: {name}']['best']
-
-    print(f'\nSort summary for {run["info"]["label"]}. The hpgeom sort is estimated from ring '
-          'query - nest query - nest_to_ring.\n')
-    print('|Box|hpgeom sort|numpy sort|Ring query|Ring query using numpy sort|Ratio|')
-    print('|---|---:|---:|---:|---:|---:|')
-    for width in SORT_WIDTHS:
-        try:
-            query, numpy_query, nest, convert, numpy_sort = (get(width, name) for name in (
-                'ring query', 'ring query using numpy sort', 'nest query', 'nest_to_ring',
-                'numpy sort'))
-        except KeyError:
-            continue
-        print(f'|{width} deg|{format_time(max(query - nest - convert, 0))}|'
-              f'{format_time(numpy_sort)}|{format_time(query)}|{format_time(numpy_query)}|'
-              f'{query/numpy_query:.2f}|')
-    print('\nA ratio above 1 means that the query would be faster with the numpy sort. This is not '
-          'meaningful for version 1.8.0 or earlier.')
-
-
 def compare(filenames):
     """Print markdown tables comparing each file to the first one."""
     runs = []
@@ -308,10 +260,6 @@ def compare(filenames):
         cells += [f'{reference["best"]/r["best"]:.2f}x' if r else '-' for r in results[1:]]
         same = all(r['hash'] == reference['hash'] for r in results if r)
         print(f'|{name}|' + '|'.join(cells) + f'|{"same" if same else "differs"}|')
-
-    for run in runs:
-        if any(key.startswith(SORT_GROUP) for key in run['results']):
-            print_sort_summary(run)
 
 
 def main():
@@ -355,13 +303,9 @@ def main():
         results[f'{group}|{name}'] = {'best': best, 'median': median, 'hash': md5}
         print(f'  {name:50s} {format_time(best):>9s}  (median {format_time(median)})', flush=True)
 
-    run = {'info': info, 'results': results}
-    if any(key.startswith(SORT_GROUP) for key in results):
-        print_sort_summary(run)
-
     if args.output:
         with open(args.output, 'w') as f:
-            json.dump(run, f, indent=1)
+            json.dump({'info': info, 'results': results}, f, indent=1)
 
 
 if __name__ == '__main__':
