@@ -61,6 +61,12 @@ typedef struct healpix_info {
     Scheme scheme;
 } healpix_info;
 
+/* A run of consecutive ring pixels. */
+typedef struct ring_run {
+    int64_t start;
+    int64_t size;
+} ring_run;
+
 healpix_info healpix_info_from_order(int order, enum Scheme scheme);
 healpix_info healpix_info_from_nside(int64_t nside, enum Scheme scheme);
 
@@ -88,6 +94,9 @@ void nest2xyf(healpix_info *hpx, int64_t pix, int *ix, int *iy, int *face_num);
 void ring2xyf(healpix_info *hpx, int64_t pix, int *ix, int *iy, int *face_num);
 int64_t nest2ring(healpix_info *hpx, int64_t pix);
 int64_t ring2nest(healpix_info *hpx, int64_t pix);
+size_t nest_ranges_count_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range);
+size_t nest_ranges_to_ring_runs(healpix_info *hpx, const int64_t *ranges, size_t n_range,
+                                ring_run *runs);
 vec3 pix2vec(healpix_info *hpx, int64_t pix);
 int64_t vec2pix(healpix_info *hpx, vec3 *vec);
 
